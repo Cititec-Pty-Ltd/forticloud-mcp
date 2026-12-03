@@ -1,6 +1,7 @@
 import type { Api } from '../client.js';
 import { ASSET_NO_RECORDS } from '../client.js';
 import {
+  accountIdOf,
   accountNames,
   allDevices,
   assetFolders,
@@ -20,6 +21,7 @@ import {
   byMoment,
   listOf,
   pageOf,
+  recheckAccounts,
   serialOf,
   subAccounts,
   tidy,
@@ -90,7 +92,9 @@ export function completeness(complete: boolean): { complete?: false; warning?: s
 }
 
 export async function devicesWithAccounts(api: Api) {
-  const [{ devices, complete }, accounts] = await Promise.all([allDevices(api), accountNames(api)]);
+  const [{ devices, complete }, first] = await Promise.all([allDevices(api), accountNames(api)]);
+  // A device in an account the cached list does not name re-reads it (at most every few minutes).
+  const accounts = await recheckAccounts(api, first, devices.map(accountIdOf));
   return { rows: devices.map((d) => deviceRow(d, accounts ?? undefined)), complete, accounts };
 }
 
@@ -129,11 +133,14 @@ async function status(api: Api) {
 }
 
 async function listAccounts(args: Raw, api: Api) {
-  const [subs, inventory] = await Promise.all([
+  const [first, inventory] = await Promise.all([
     subAccounts(api),
     devicesWithAccounts(api).catch((err) => ({ rows: [] as DeviceRow[], complete: false, error: partError(err) })),
   ]);
   const rows = inventory.rows;
+  // devicesWithAccounts re-reads the sub-accounts when a device is in one the cached list lacks; list that read.
+  const listed = new Set(first.rows.map((a) => a.accountId));
+  const subs = rows.some((r) => r.accountId !== undefined && r.accountId !== -1 && !listed.has(r.accountId)) ? await subAccounts(api) : first;
   const counts = new Map<number, { devices: number; offline: number }>();
   for (const r of rows) {
     if (r.accountId === undefined) continue;
@@ -198,7 +205,6 @@ function extraFields(d: Raw): Raw | undefined {
 
 async function getDevice(args: Raw, api: Api) {
   const sn = checkSerial(args.serial);
-  const accounts = await accountNames(api);
   let raw: Raw | undefined;
   try {
     const body = await api.fgt(`/devices/${sn}`);
@@ -213,6 +219,7 @@ async function getDevice(args: Raw, api: Api) {
       throw new Error(`${(err as Error).message} It is not in the device list either, but that list is incomplete: ${INCOMPLETE_WARNING}`);
     }
   }
+  const accounts = await accountNames(api, [accountIdOf(raw ?? {})]);
   const [backup, asset] = await Promise.all([
     api.fgt(`/devices/${sn}/configbackups/setting`).then(
       (b) => tidy(b),

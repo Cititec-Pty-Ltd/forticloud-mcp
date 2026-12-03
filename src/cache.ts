@@ -12,6 +12,8 @@ interface Entry<T> {
   /** When the load started: an entry's age is never understated. */
   at: number;
   value: Promise<T>;
+  /** Settled with a value that was kept. */
+  ok?: boolean;
 }
 
 export interface TtlCacheOptions<T> {
@@ -63,7 +65,7 @@ export class TtlCache<T> {
   /** Stores a value that is already known (another load produced it). */
   set(key: string, value: T, at = Date.now()): void {
     if (this.options.keep && !this.options.keep(value)) return;
-    this.insert(key, { at, value: Promise.resolve(value) }, Date.now());
+    this.insert(key, { at, value: Promise.resolve(value), ok: true }, Date.now());
   }
 
   delete(key: string): void {
@@ -82,12 +84,18 @@ export class TtlCache<T> {
   private start(key: string, load: () => Promise<T>, now: number): Promise<T> {
     const value = load();
     const entry: Entry<T> = { at: now, value };
+    // A refresh asked for before the TTL ran out (maxAgeMs) replaces a value still good.
+    const previous = this.entries.get(key);
     this.insert(key, entry, now);
     const drop = () => {
-      if (this.entries.get(key) === entry) this.entries.delete(key);
+      if (this.entries.get(key) !== entry) return;
+      this.entries.delete(key);
+      // A failed or partial refresh does not throw away that value.
+      if (previous?.ok && Date.now() - previous.at < this.options.ttlMs) this.entries.set(key, previous);
     };
     value.then((v) => {
       if (this.options.keep && !this.options.keep(v)) drop();
+      else entry.ok = true;
     }, drop);
     return value;
   }

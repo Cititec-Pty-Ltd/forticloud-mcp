@@ -68,6 +68,15 @@ describe('TtlCache', () => {
     expect(await cache.get('k', async () => ({ ok: true }))).toEqual({ ok: true });
     expect(cache.size).toBe(1);
   });
+  it('a failed or partial refresh keeps the value it was asked to replace', async () => {
+    const cache = new TtlCache<{ ok: boolean; n: number }>({ ttlMs: 10 * MIN, maxEntries: 10, keep: (v) => v.ok });
+    await cache.get('k', async () => ({ ok: true, n: 1 }));
+    vi.advanceTimersByTime(MIN);
+    await expect(cache.get('k', async () => Promise.reject(new Error('boom')), 1)).rejects.toThrow('boom');
+    expect(await cache.peek('k')).toEqual({ ok: true, n: 1 });
+    expect(await cache.get('k', async () => ({ ok: false, n: 2 }), 1)).toEqual({ ok: false, n: 2 });
+    expect(await cache.peek('k')).toEqual({ ok: true, n: 1 });
+  });
   it('sweeps expired entries on insert, at most once a minute', async () => {
     const cache = new TtlCache<number>({ ttlMs: 30_000, maxEntries: 10 });
     await cache.get('a', async () => 1); // first insert sweeps (nothing to drop)
@@ -165,6 +174,28 @@ describe('sub-account cache (1 hour, shared with forticloud_list_accounts)', () 
     expect(dataOf(await call('forticloud_list_devices')).devices.some((d: any) => d.account === 'Example Account A')).toBe(true);
     expect(dataOf(await call('forticloud_list_accounts')).accounts).toHaveLength(2);
     expect(count(calls, '/subaccounts')).toBe(3);
+  });
+  it('a device in an account the cached list lacks re-reads it, at most every 5 minutes', async () => {
+    let devices: Record<string, unknown>[] = DEVICES;
+    let subs: Record<string, unknown> = SUBACCOUNTS;
+    const { fn, calls } = fakeForticloud({ [`${FGT}/subaccounts`]: () => json(subs), [`${FGT}/devices`]: () => json(devices) });
+    setFetchForTests(fn);
+    await call('forticloud_list_devices');
+    expect(count(calls, '/subaccounts')).toBe(1);
+    // A new account and a device in it.
+    vi.advanceTimersByTime(6 * MIN);
+    subs = { total: 3, data: [...SUBACCOUNTS.data, { oid: 300, name: 'Example Account C', parent: 0 }] };
+    devices = [...DEVICES.map((d) => ({ ...d, total: 3 })), { sn: 'FGT60FTK00000003', name: 'site-c-fw', tunnelAlive: true, subAccountOid: 300, total: 3 }];
+    expect(dataOf(await call('forticloud_list_devices', { account: 'account c' })).devices.map((d: any) => d.serial)).toEqual(['FGT60FTK00000003']);
+    const listed = dataOf(await call('forticloud_list_accounts'));
+    expect(listed.accounts.find((a: any) => a.accountId === 300)).toMatchObject({ name: 'Example Account C', devices: 1 });
+    expect(count(calls, '/subaccounts')).toBe(2);
+    // An account the API does not name is not asked about again within 5 minutes.
+    vi.advanceTimersByTime(2 * MIN);
+    devices = [...devices.map((d) => ({ ...d, total: 4 })), { sn: 'FGT60FTK00000004', tunnelAlive: true, subAccountOid: 400, total: 4 }];
+    await call('forticloud_list_devices');
+    await call('forticloud_list_accounts');
+    expect(count(calls, '/subaccounts')).toBe(2);
   });
   it('a list shorter than its advertised total is shown but not cached', async () => {
     const { fn, calls } = fakeForticloud({ [`${FGT}/subaccounts`]: json({ ...SUBACCOUNTS, total: 5 }), [`${FGT}/devices`]: json(DEVICES) });

@@ -265,7 +265,7 @@ export interface DeviceRow {
 
 /** One device from FortiGate Cloud's /devices, trimmed to the useful fields. */
 export function deviceRow(d: Raw, accounts?: Map<number, string>): DeviceRow {
-  const accountId = num(d.subAccountOid ?? d.subAccountId ?? d.accountId);
+  const accountId = accountIdOf(d);
   return compact({
     serial: clean(serialOf(d), 40) ?? '?',
     name: clean(d.name ?? d.hostname ?? d.hostName, 120),
@@ -301,6 +301,8 @@ export const DEVICE_STATUS_MS = 60_000;
 export const DEVICE_IDENTITY_MS = 15 * 60_000;
 /** Sub-accounts change about monthly. */
 export const ACCOUNT_CACHE_MS = 60 * 60_000;
+/** A device in an account the cached list does not name re-reads the list, but only when it is older than this. */
+export const ACCOUNT_RECHECK_MS = 5 * 60_000;
 /** Asset Management folders rarely change. */
 export const FOLDER_CACHE_MS = 60 * 60_000;
 /** Most credential sets each cache holds. */
@@ -383,7 +385,7 @@ function identityIndex(list: DeviceList): IdentityIndex {
       serial,
       name: clean(d.name ?? d.hostname ?? d.hostName, 120),
       model: clean(d.model ?? d.platform, 60),
-      accountId: num(d.subAccountOid ?? d.subAccountId ?? d.accountId),
+      accountId: accountIdOf(d),
     }) as DeviceIdentity;
     bySerial.set(serial, id);
     if (id.name) {
@@ -453,32 +455,60 @@ export async function cachedIdentity(api: Api, serial: string): Promise<DeviceId
  * and every account name shown. Kept for an hour; an error or a list shorter
  * than the `total` it advertises is not kept.
  */
-export function subAccounts(api: Api): Promise<SubAccountList> {
+export function subAccounts(api: Api, maxAgeMs?: number): Promise<SubAccountList> {
   return accountCache.get(api.cacheKey, async () => {
     const body = await api.fgt('/subaccounts');
     const rows = accountRows(body);
     const total = body && typeof body === 'object' && !Array.isArray(body) ? num((body as Raw).total) : undefined;
     return { rows, complete: total === undefined || rows.length >= total };
-  });
+  }, maxAgeMs);
+}
+
+/** The sub-account ID a FortiGate Cloud device belongs to. */
+export function accountIdOf(d: Raw): number | undefined {
+  return num(d.subAccountOid ?? d.subAccountId ?? d.accountId);
+}
+
+function nameMap({ rows }: SubAccountList): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const a of rows) if (a.accountId !== undefined && a.name) map.set(a.accountId, a.name);
+  return map;
 }
 
 /**
  * FortiGate Cloud sub-accounts (an MSSP's client accounts) by ID; null when the
- * API refuses (not cached, so the next call asks again). A rate limit is never
- * turned into null: it is thrown, so the call stops and reports the wait.
+ * API refuses (not cached, so the next call asks again). When one of
+ * `needed` (account IDs on devices) is not in the cached list, the list is read again
+ * once if it is older than ACCOUNT_RECHECK_MS, so a new account is named
+ * without waiting out the hour. A rate limit is never turned into null: it is
+ * thrown, so the call stops and reports the wait.
  */
-export function accountNames(api: Api): Promise<Map<number, string> | null> {
-  return subAccounts(api).then(
-    ({ rows }) => {
-      const map = new Map<number, string>();
-      for (const a of rows) if (a.accountId !== undefined && a.name) map.set(a.accountId, a.name);
-      return map;
-    },
-    (err) => {
-      if (err instanceof ForticloudRateLimitError) throw err;
-      return null;
-    }
-  );
+export async function accountNames(api: Api, needed: Iterable<number | undefined> = []): Promise<Map<number, string> | null> {
+  let map: Map<number, string>;
+  try {
+    map = nameMap(await subAccounts(api));
+  } catch (err) {
+    if (err instanceof ForticloudRateLimitError) throw err;
+    return null;
+  }
+  return recheckAccounts(api, map, needed);
+}
+
+/** accountNames' re-read for account IDs the map does not name; the map itself when none is missing or the re-read fails. */
+export async function recheckAccounts(
+  api: Api,
+  map: Map<number, string> | null,
+  needed: Iterable<number | undefined>
+): Promise<Map<number, string> | null> {
+  if (!map) return map;
+  const unnamed = (id: number | undefined) => id !== undefined && id !== -1 && !map.has(id);
+  if (![...needed].some(unnamed)) return map;
+  try {
+    return nameMap(await subAccounts(api, ACCOUNT_RECHECK_MS));
+  } catch (err) {
+    if (err instanceof ForticloudRateLimitError) throw err;
+    return map;
+  }
 }
 
 /** Asset Management folders (raw), kept for an hour; an answer without a folder list is not kept. */

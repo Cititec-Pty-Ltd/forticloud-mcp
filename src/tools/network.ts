@@ -44,7 +44,7 @@ export async function deviceInfo(
     const note = `The device list could not be read: ${partError(err)}`;
     const id = await cachedIdentity(api, sn);
     if (!id) return { row: { serial: sn }, note, known: false };
-    const accounts = await accountNames(api);
+    const accounts = await accountNames(api, [id.accountId]);
     const account = id.accountId === undefined ? undefined : (accounts?.get(id.accountId) ?? (id.accountId === -1 ? '<Default>' : undefined));
     return {
       row: compact({ serial: sn, name: id.name, model: id.model, account, accountId: id.accountId }) as Partial<DeviceRow> & { serial: string },
