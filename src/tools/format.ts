@@ -1,5 +1,6 @@
 import type { Api } from '../client.js';
-import { displayTimeZone } from '../client.js';
+import { ASSET_NO_RECORDS, displayTimeZone } from '../client.js';
+import { TtlCache } from '../cache.js';
 import { ForticloudRateLimitError } from '../types.js';
 import { InputError, clean, compact, num } from './shared.js';
 
@@ -294,15 +295,103 @@ export function listOf(body: unknown): Raw[] {
 
 const DEVICE_PAGE = 500;
 const MAX_DEVICE_PAGES = 10;
-const CACHE_MS = 60_000;
-const ACCOUNT_CACHE_MS = 5 * 60_000;
+/** Device status (connection, firmware) is never shown from a list older than this. */
+export const DEVICE_STATUS_MS = 60_000;
+/** Device identity (serial, name, model, account) changes about weekly; the index used to resolve it is kept this long. */
+export const DEVICE_IDENTITY_MS = 15 * 60_000;
+/** Sub-accounts change about monthly. */
+export const ACCOUNT_CACHE_MS = 60 * 60_000;
+/** Asset Management folders rarely change. */
+export const FOLDER_CACHE_MS = 60 * 60_000;
+/** Most credential sets each cache holds. */
+const MAX_CACHE_KEYS = 32;
 
-const deviceCache = new Map<string, { at: number; value: Promise<{ devices: Raw[]; complete: boolean }> }>();
-const accountCache = new Map<string, { at: number; value: Promise<Map<number, string> | null> }>();
+export interface DeviceList {
+  devices: Raw[];
+  complete: boolean;
+}
+
+/** What identifies a FortiGate; nothing here is status. */
+export interface DeviceIdentity {
+  serial: string;
+  name?: string;
+  model?: string;
+  accountId?: number;
+}
+
+interface IdentityIndex {
+  bySerial: Map<string, DeviceIdentity>;
+  byName: Map<string, DeviceIdentity[]>;
+  complete: boolean;
+}
+
+export interface SubAccountList {
+  rows: ReturnType<typeof accountRows>;
+  complete: boolean;
+}
+
+// Every cache is keyed by api.cacheKey (a SHA-256 of the credentials), shares a load in
+// flight, and never keeps an error or a partial answer.
+const deviceCache = new TtlCache<DeviceList>({ ttlMs: DEVICE_STATUS_MS, maxEntries: MAX_CACHE_KEYS, keep: (v) => v.complete });
+const identityCache = new TtlCache<IdentityIndex>({ ttlMs: DEVICE_IDENTITY_MS, maxEntries: MAX_CACHE_KEYS, keep: (v) => v.complete });
+const accountCache = new TtlCache<SubAccountList>({ ttlMs: ACCOUNT_CACHE_MS, maxEntries: MAX_CACHE_KEYS, keep: (v) => v.complete });
+const folderCache = new TtlCache<{ folders: Raw[]; complete: boolean }>({ ttlMs: FOLDER_CACHE_MS, maxEntries: MAX_CACHE_KEYS, keep: (v) => v.complete });
 
 export function clearCaches(): void {
   deviceCache.clear();
+  identityCache.clear();
   accountCache.clear();
+  folderCache.clear();
+}
+
+/** Reads /devices page by page (see allDevices). */
+async function readDevices(api: Api): Promise<DeviceList> {
+  const seen = new Map<string, Raw>();
+  let complete = false;
+  // The largest total any page advertised: a later empty or short page carries none, and must not erase it.
+  let total: number | undefined;
+  for (let page = 0; page < MAX_DEVICE_PAGES; page++) {
+    const items = listOf(await api.fgt('/devices', { limit: DEVICE_PAGE, offset: page * DEVICE_PAGE }));
+    const before = seen.size;
+    for (const d of items) {
+      const sn = serialOf(d);
+      if (sn && !seen.has(sn)) seen.set(sn, d);
+      const t = num(d.total);
+      if (t !== undefined) total = Math.max(total ?? 0, t);
+    }
+    if (total !== undefined && seen.size >= total) {
+      complete = true;
+      break;
+    }
+    if (items.length < DEVICE_PAGE) {
+      // The last page; it is the whole fleet unless the items say there are more.
+      complete = total === undefined || seen.size >= total;
+      break;
+    }
+    if (seen.size === before) break; // offset ignored: a repeated full page proves nothing about the rest
+  }
+  return { devices: [...seen.values()], complete };
+}
+
+function identityIndex(list: DeviceList): IdentityIndex {
+  const bySerial = new Map<string, DeviceIdentity>();
+  const byName = new Map<string, DeviceIdentity[]>();
+  for (const d of list.devices) {
+    const serial = serialOf(d);
+    if (!serial) continue;
+    const id = compact({
+      serial,
+      name: clean(d.name ?? d.hostname ?? d.hostName, 120),
+      model: clean(d.model ?? d.platform, 60),
+      accountId: num(d.subAccountOid ?? d.subAccountId ?? d.accountId),
+    }) as DeviceIdentity;
+    bySerial.set(serial, id);
+    if (id.name) {
+      const k = id.name.toLowerCase();
+      byName.set(k, [...(byName.get(k) ?? []), id]);
+    }
+  }
+  return { bySerial, byName, complete: list.complete };
 }
 
 /**
@@ -310,72 +399,95 @@ export function clearCaches(): void {
  * (as open-source clients use it); the loop stops on a short page, when a page
  * adds no new serial (paging ignored), at the `total` the items carry, or
  * after ten pages. `complete` is true only when a short page or `total` shows
- * the whole fleet was read. Cached for a minute, so one conversation's lookups make one
- * request.
+ * the whole fleet was read. This list carries status, so it is kept for a
+ * minute at most (`maxAgeMs` asks for younger), and only when complete: a
+ * partial list is read again next call. Each complete read also refreshes the
+ * identity index (resolveDevice) at no extra cost.
  */
-export function allDevices(api: Api): Promise<{ devices: Raw[]; complete: boolean }> {
+export function allDevices(api: Api, maxAgeMs?: number): Promise<DeviceList> {
   const key = api.cacheKey;
-  const hit = deviceCache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.value;
-  const value = (async () => {
-    const seen = new Map<string, Raw>();
-    let complete = false;
-    // The largest total any page advertised: a later empty or short page carries none, and must not erase it.
-    let total: number | undefined;
-    for (let page = 0; page < MAX_DEVICE_PAGES; page++) {
-      const items = listOf(await api.fgt('/devices', { limit: DEVICE_PAGE, offset: page * DEVICE_PAGE }));
-      const before = seen.size;
-      for (const d of items) {
-        const sn = serialOf(d);
-        if (sn && !seen.has(sn)) seen.set(sn, d);
-        const t = num(d.total);
-        if (t !== undefined) total = Math.max(total ?? 0, t);
-      }
-      if (total !== undefined && seen.size >= total) {
-        complete = true;
-        break;
-      }
-      if (items.length < DEVICE_PAGE) {
-        // The last page; it is the whole fleet unless the items say there are more.
-        complete = total === undefined || seen.size >= total;
-        break;
-      }
-      if (seen.size === before) break; // offset ignored: a repeated full page proves nothing about the rest
-    }
-    return { devices: [...seen.values()], complete };
-  })();
-  deviceCache.set(key, { at: Date.now(), value });
-  value.catch(() => deviceCache.delete(key));
-  return value;
+  return deviceCache.get(
+    key,
+    async () => {
+      const started = Date.now();
+      const list = await readDevices(api);
+      if (list.complete) identityCache.set(key, identityIndex(list), started);
+      return list;
+    },
+    maxAgeMs
+  );
+}
+
+/**
+ * Resolves a serial (exact, any case) or a device name (exact, any case) to
+ * the devices it names, from the identity index (up to 15 minutes old). The
+ * index holds no status: show connection or firmware from allDevices. A query
+ * the index does not know triggers one refresh (a device list read no older
+ * than this call) before it is reported as not found; `complete: false` means
+ * that list was partial, so "not found" is not proof.
+ */
+export async function resolveDevice(api: Api, query: string): Promise<{ matches: DeviceIdentity[]; complete: boolean }> {
+  const since = Date.now();
+  const key = api.cacheKey;
+  const q = query.trim();
+  const find = (ix: IdentityIndex) => {
+    const bySerial = ix.bySerial.get(q.toUpperCase());
+    return bySerial ? [bySerial] : (ix.byName.get(q.toLowerCase()) ?? []);
+  };
+  const first = identityCache.lookup(key, async () => identityIndex(await allDevices(api)));
+  const ix = await first.value;
+  const matches = find(ix);
+  // Found, or the index was read during this call: nothing fresher to ask for.
+  if (matches.length || first.at >= since) return { matches, complete: ix.complete };
+  const fresh = identityIndex(await allDevices(api, Date.now() - since + 1));
+  return { matches: find(fresh), complete: fresh.complete };
+}
+
+/** The identity of one serial from the index when it is already loaded and fresh; never reads anything. */
+export async function cachedIdentity(api: Api, serial: string): Promise<DeviceIdentity | undefined> {
+  return (await identityCache.peek(api.cacheKey))?.bySerial.get(serial.toUpperCase());
+}
+
+/**
+ * FortiGate Cloud sub-accounts with their parent, for forticloud_list_accounts
+ * and every account name shown. Kept for an hour; an error or a list shorter
+ * than the `total` it advertises is not kept.
+ */
+export function subAccounts(api: Api): Promise<SubAccountList> {
+  return accountCache.get(api.cacheKey, async () => {
+    const body = await api.fgt('/subaccounts');
+    const rows = accountRows(body);
+    const total = body && typeof body === 'object' && !Array.isArray(body) ? num((body as Raw).total) : undefined;
+    return { rows, complete: total === undefined || rows.length >= total };
+  });
 }
 
 /**
  * FortiGate Cloud sub-accounts (an MSSP's client accounts) by ID; null when the
- * API refuses. A rate limit is never turned into null: it is thrown, so the
- * call stops and reports the wait, and it is not cached.
+ * API refuses (not cached, so the next call asks again). A rate limit is never
+ * turned into null: it is thrown, so the call stops and reports the wait.
  */
 export function accountNames(api: Api): Promise<Map<number, string> | null> {
-  const key = api.cacheKey;
-  const hit = accountCache.get(key);
-  if (hit && Date.now() - hit.at < ACCOUNT_CACHE_MS) return hit.value;
-  const value = api
-    .fgt('/subaccounts')
-    .then((body) => {
+  return subAccounts(api).then(
+    ({ rows }) => {
       const map = new Map<number, string>();
-      for (const a of listOf(body)) {
-        const id = num(a.oid ?? a.id ?? a.accountId);
-        const name = clean(a.name ?? a.accountName, 120);
-        if (id !== undefined && name) map.set(id, name);
-      }
+      for (const a of rows) if (a.accountId !== undefined && a.name) map.set(a.accountId, a.name);
       return map;
-    })
-    .catch((err) => {
+    },
+    (err) => {
       if (err instanceof ForticloudRateLimitError) throw err;
       return null;
-    });
-  accountCache.set(key, { at: Date.now(), value });
-  value.catch(() => accountCache.delete(key));
-  return value;
+    }
+  );
+}
+
+/** Asset Management folders (raw), kept for an hour; an answer without a folder list is not kept. */
+export function assetFolders(api: Api): Promise<{ folders: Raw[]; complete: boolean }> {
+  return folderCache.get(api.cacheKey, async () => {
+    const res = await api.asset('/folders/list', {});
+    if (Array.isArray(res.folders)) return { folders: res.folders as Raw[], complete: true };
+    return { folders: [], complete: res.status === ASSET_NO_RECORDS };
+  });
 }
 
 /** Sub-accounts with their parent, for forticloud_list_accounts. */

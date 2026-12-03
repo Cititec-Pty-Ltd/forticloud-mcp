@@ -74,7 +74,20 @@ All URLs must be https.
 
 17 tools, all read-only.
 
-Lists return `total`, `count`, `offset` and `nextOffset` (Asset Management lists: `totalPages` and `nextPage`), and each response is capped at 60,000 characters. The device list is read once a minute at most and shared by the tools in one session. When FortiGate Cloud does not return the whole device list (paging stops before its advertised total), every result built on it (status, accounts, devices, firmware, config backups, search) carries `complete: false` and a `warning`, so a partial inventory is never presented as the whole fleet.
+Lists return `total`, `count`, `offset` and `nextOffset` (Asset Management lists: `totalPages` and `nextPage`), and each response is capped at 60,000 characters. When FortiGate Cloud does not return the whole device list (paging stops before its advertised total), every result built on it (status, accounts, devices, firmware, config backups, search) carries `complete: false` and a `warning`, so a partial inventory is never presented as the whole fleet.
+
+### Caching
+
+Asset Management allows only 10 errors an hour (and 100 calls a minute, 1,000 an hour), so lookups that rarely change are kept in memory:
+
+| What | Kept for | Used by |
+|---|---|---|
+| Device list (with status: connection, firmware) | 60 s | every tool that shows a device's status: `forticloud_list_devices`, `forticloud_firmware_summary`, `forticloud_list_accounts` (device counts), `forticloud_search`, `forticloud_config_backup_status`, `forticloud_find_ip`, the header of `forticloud_get_network` / `get_routing` / `get_vpn` / `get_admin_access` |
+| Device identity index (serial, name, model, account; no status) | 15 min | resolving a name or serial to a device. Filled by every complete device-list read at no extra cost. A name or serial it does not know triggers one fresh device-list read before it is reported as not found. When the device list cannot be read, the per-device tools still show the name, account and model from it, without connection or firmware |
+| Sub-accounts | 1 h | `forticloud_list_accounts` and the account names on every device row |
+| Asset Management folders | 1 h | `forticloud_list_folders` |
+
+Status is never shown from data more than 60 s old. `forticloud_status` always checks both portals live. Every cache is keyed by a SHA-256 digest of the API user, its password and the endpoints (never the credentials themselves), shares a read already in flight, and never keeps an error or a partial answer (a device list cut before its advertised total, a sub-account list shorter than its `total`): those are returned as they are and read again next call. Expired entries are swept on insert (at most once a minute) and each cache holds at most 32 credential sets, dropping the oldest first. Nothing is shared between server processes.
 
 ### Network tools
 

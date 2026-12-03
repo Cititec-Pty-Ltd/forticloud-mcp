@@ -267,7 +267,7 @@ describe('FortiGate Cloud devices', () => {
     expect(dataOf(await call('forticloud_list_devices', { connection: 'offline' })).devices.map((d: any) => d.serial)).toEqual(['FGT40FTK00000002']);
     expect(dataOf(await call('forticloud_list_devices', { firmware: '7.4' })).total).toBe(1);
   });
-  it('stops paging when the API ignores offset, and reads the device list once a minute', async () => {
+  it('stops paging when the API ignores offset, and does not cache the partial list', async () => {
     const page = Array.from({ length: 500 }, (_, i) => ({ sn: `FGT60FTK${String(i).padStart(8, '0')}`, tunnelAlive: true }));
     let n = 0;
     const { fn } = fakeForticloud(fgtRoutes({ [`${FGT}/devices`]: () => (n++, json(page)) }));
@@ -276,7 +276,7 @@ describe('FortiGate Cloud devices', () => {
     expect(first.total).toBe(500);
     expect(first.complete).toBe(false);
     await call('forticloud_firmware_summary');
-    expect(n).toBe(2);
+    expect(n).toBe(4);
   });
   it('keeps the total page 1 advertised when page 2 is empty or short', async () => {
     const page1 = Array.from({ length: 500 }, (_, i) => ({ sn: `FGT60FTK${String(i).padStart(8, '0')}`, tunnelAlive: true, total: 1200 }));

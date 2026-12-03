@@ -2,8 +2,8 @@ import type { Api } from '../client.js';
 import { ASSET_NO_RECORDS } from '../client.js';
 import {
   accountNames,
-  accountRows,
   allDevices,
+  assetFolders,
   assetRow,
   assetsOf,
   checkSerial,
@@ -21,6 +21,7 @@ import {
   listOf,
   pageOf,
   serialOf,
+  subAccounts,
   tidy,
 } from './format.js';
 import type { DeviceRow } from './format.js';
@@ -128,8 +129,8 @@ async function status(api: Api) {
 }
 
 async function listAccounts(args: Raw, api: Api) {
-  const [body, inventory] = await Promise.all([
-    api.fgt('/subaccounts'),
+  const [subs, inventory] = await Promise.all([
+    subAccounts(api),
     devicesWithAccounts(api).catch((err) => ({ rows: [] as DeviceRow[], complete: false, error: partError(err) })),
   ]);
   const rows = inventory.rows;
@@ -141,7 +142,7 @@ async function listAccounts(args: Raw, api: Api) {
     if (r.connection === 'offline') c.offline++;
     counts.set(r.accountId, c);
   }
-  const accounts = accountRows(body)
+  const accounts = subs.rows
     .filter((a) => has(a.name, str(args.name)))
     .map((a) => ({ ...a, ...(a.accountId !== undefined ? counts.get(a.accountId) : undefined) }))
     .sort((a, b) => String(a.name ?? '').localeCompare(String(b.name ?? '')));
@@ -458,8 +459,8 @@ async function listContracts(args: Raw, api: Api) {
 }
 
 async function listFolders(args: Raw, api: Api) {
-  const res = await api.asset('/folders/list', {});
-  const rows = (Array.isArray(res.folders) ? (res.folders as Raw[]) : [])
+  const { folders } = await assetFolders(api);
+  const rows = folders
     .map((f) =>
       compact({
         folderId: num(f.folderId ?? f.id),

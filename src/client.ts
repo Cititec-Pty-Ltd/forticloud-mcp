@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { gunzipSync } from 'node:zlib';
 import { logger } from './utils/logger.js';
 import { fetchWithRateLimitRetry } from './rate-limit.js';
+import { credentialKey } from './cache.js';
 import type { FetchFn } from './rate-limit.js';
 import { ForticloudApiError, ForticloudAuthError, ForticloudRateLimitError } from './types.js';
 import type { ForticloudConfig, Portal } from './types.js';
@@ -481,7 +482,7 @@ export interface Api {
   /** Issues (or reuses) the token for a portal; for the status tool. */
   token(portal: Portal): Promise<{ secondsLeft?: number }>;
   readonly config: Pick<ForticloudConfig, 'assetUrl' | 'fgtUrl' | 'authUrl' | 'assetClientId' | 'fgtClientId'>;
-  /** Identifies the API user and endpoints, so caches never cross from one configuration to another. */
+  /** SHA-256 of the API user, its password and the endpoints, so caches never cross from one configuration to another and never hold a credential. */
   readonly cacheKey: string;
 }
 
@@ -494,7 +495,15 @@ export function makeApi(config: ForticloudConfig): Api {
       assetClientId: config.assetClientId,
       fgtClientId: config.fgtClientId,
     },
-    cacheKey: [config.authUrl, config.fgtUrl, config.fgtClientId, config.apiId].join('|'),
+    cacheKey: credentialKey([
+      config.authUrl,
+      config.fgtUrl,
+      config.fgtClientId,
+      config.assetUrl,
+      config.assetClientId,
+      config.apiId,
+      config.apiPassword,
+    ]),
     async asset<T>(path: string, body: Record<string, unknown>) {
       if (!ASSET_READS.has(path)) throw new Error(`Not an Asset Management read endpoint: ${path}`);
       const out = await portalRequest<Record<string, unknown>>(config, 'asset', 'POST', path, { body });
