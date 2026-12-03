@@ -944,7 +944,7 @@ async function getVpn(args: Raw, api: Api) {
   // else is tried (FortiGate Cloud allows few errors a minute).
   const p1Got = await get(ctx, 'vpnPhase1', READ.phase1);
   if (!p1Got.ok && p1Got.fail.reason === 'rate_limited') throw ctx.rateLimit!;
-  const unknownDevice = !p1Got.ok && p1Got.fail.reason === 'not_supported' && !device.row.connection && !!device.note;
+  const unknownDevice = !p1Got.ok && p1Got.fail.reason === 'not_supported' && !device.known;
   const down = !p1Got.ok && (p1Got.deviceDown || unknownDevice);
   const skip = (read: string) =>
     notTried(

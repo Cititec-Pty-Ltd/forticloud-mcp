@@ -2,7 +2,7 @@ import type { Api } from '../client.js';
 import { MAX_NESTED } from '../fortios.js';
 import type { FortiosEndpointName, FortiosResult } from '../fortios.js';
 import { ForticloudApiError, ForticloudRateLimitError } from '../types.js';
-import { checkSerial, timeIn } from './format.js';
+import { DEVICE_IDENTITY_MS, accountNames, cachedIdentity, checkSerial, timeIn } from './format.js';
 import type { DeviceRow } from './format.js';
 import { cidr, isPrivate, parseFortiosNet, parseQuery, relate, subnetText } from './ip.js';
 import type { Net, Relation } from './ip.js';
@@ -23,15 +23,34 @@ const addr = (v: unknown) => {
   return s && s !== '0.0.0.0' && s !== '0.0.0.0 0.0.0.0' ? s : undefined;
 };
 
-/** The device's name, account and connection from the (cached) FortiGate Cloud list; just the serial when it cannot be read. */
-export async function deviceInfo(api: Api, sn: string): Promise<{ row: Partial<DeviceRow> & { serial: string }; note?: string }> {
+/**
+ * The device's name, account, model and status (connection, firmware) from the
+ * FortiGate Cloud list, which is never more than a minute old. When that list
+ * cannot be read, name, account and model still come from the identity index
+ * if it is already loaded (it holds no status, so connection and firmware are
+ * left out); otherwise just the serial. `known` is false when the serial is in
+ * neither.
+ */
+export async function deviceInfo(
+  api: Api,
+  sn: string
+): Promise<{ row: Partial<DeviceRow> & { serial: string }; note?: string; known: boolean }> {
   try {
     const { rows } = await devicesWithAccounts(api);
     const row = rows.find((r) => r.serial.toUpperCase() === sn);
-    return row ? { row } : { row: { serial: sn }, note: 'This serial is not in the FortiGate Cloud device list.' };
+    return row ? { row, known: true } : { row: { serial: sn }, note: 'This serial is not in the FortiGate Cloud device list.', known: false };
   } catch (err) {
     rethrowRateLimit(err);
-    return { row: { serial: sn }, note: `The device list could not be read: ${partError(err)}` };
+    const note = `The device list could not be read: ${partError(err)}`;
+    const id = await cachedIdentity(api, sn);
+    if (!id) return { row: { serial: sn }, note, known: false };
+    const accounts = await accountNames(api, [id.accountId]);
+    const account = id.accountId === undefined ? undefined : (accounts?.get(id.accountId) ?? (id.accountId === -1 ? '<Default>' : undefined));
+    return {
+      row: compact({ serial: sn, name: id.name, model: id.model, account, accountId: id.accountId }) as Partial<DeviceRow> & { serial: string },
+      note: `${note} Name, account and model are from the device index (up to ${DEVICE_IDENTITY_MS / 60_000} minutes old); connection and firmware are not shown.`,
+      known: true,
+    };
   }
 }
 

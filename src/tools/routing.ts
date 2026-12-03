@@ -814,7 +814,7 @@ async function getRouting(args: Raw, api: Api) {
   if (!staticGot.ok && staticGot.fail.reason === 'rate_limited') throw ctx.rateLimit!;
   // A 404 for a serial FortiGate Cloud does not list is the device missing, not an old FortiOS:
   // every other read would 404 too and spend FortiGate Cloud's small error budget.
-  const unknownDevice = !staticGot.ok && staticGot.fail.reason === 'not_supported' && !device.row.connection && !!device.note;
+  const unknownDevice = !staticGot.ok && staticGot.fail.reason === 'not_supported' && !device.known;
   const down = !staticGot.ok && (staticGot.deviceDown || unknownDevice);
   const skip = (read: string) =>
     notTried(
