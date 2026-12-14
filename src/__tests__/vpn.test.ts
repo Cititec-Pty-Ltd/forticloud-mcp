@@ -1215,7 +1215,29 @@ describe('forticloud_get_vpn: SSL-VPN exposure', () => {
     setFetchForTests(fn);
     const out = dataOf(await call({ serial: SN }));
     expect(out.sslVpn).toMatchObject({ exposure: 'listening-no-policy', policies: { count: 0, disabled: 1, list: [{ id: 7, status: 'disable' }] } });
-    expect(out.sslVpn.exposureNote).toMatch(/listens on wan1 port 443, but no enabled firewall policy/);
+    expect(out.sslVpn.exposureNote).toMatch(/listens on wan1 port 443, but no enabled accept policy/);
+  });
+
+  it('an enabled deny policy from ssl.root does not let users through: listening-no-policy', async () => {
+    const pols = [{ policyid: 7, name: 'block-ssl', srcintf: [{ name: 'ssl.root' }], status: 'enable', action: 'deny' }];
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json(envelope(pols)) }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'listening-no-policy', policies: { interface: 'ssl.root', count: 0, notAccept: 1, list: [{ id: 7, action: 'deny' }] } });
+    expect(out.sslVpn.exposureNote).toMatch(/no enabled accept policy has source interface ssl\.root/);
+  });
+
+  it('in a non-root VDOM the SSL-VPN interface is ssl.<vdom>', async () => {
+    const pols = [
+      { policyid: 3, name: 'ssl-to-lan', srcintf: [{ name: 'ssl.customer1' }], status: 'enable', action: 'accept' },
+      { policyid: 4, name: 'other-vdom-name', srcintf: [{ name: 'ssl.root' }], status: 'enable', action: 'accept' },
+    ];
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json({ ...envelope(pols), vdom: 'customer1' }) }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN, vdom: 'customer1' }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'listening', policies: { interface: 'ssl.customer1', count: 1, list: [{ id: 3 }] } });
+    expect(out.sslVpn.policies.list).toHaveLength(1);
+    expect(out.sslVpn.exposureNote).toMatch(/from ssl\.customer1 lets/);
   });
 
   it('a policy with ssl.root among several source interfaces counts', async () => {

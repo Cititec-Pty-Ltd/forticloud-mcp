@@ -17,7 +17,7 @@ import type { ToolSpec } from './spec.js';
  * auto-negotiate, ADVPN), the phase 2 selectors, the live state (up, partially
  * up or down, per phase 2, with byte counters), the static routes over it and
  * the BGP neighbors over it; SSL-VPN exposure (settings, source interfaces and
- * the ssl.root firewall policies). Then the primary/backup pairs, and one plain line
+ * the firewall policies from the SSL-VPN interface). Then the primary/backup pairs, and one plain line
  * per remote site saying whether failover should work.
  *
  * Every read is reported on its own (not supported, denied, rate limited,
@@ -430,21 +430,24 @@ function sslSettings(cfgGot: Got) {
   return { cfg, ifaces, isOn, listening: isOn === true && ifaces.length > 0 };
 }
 
-/** The interface FortiOS gives SSL-VPN users: a firewall policy from it lets them through. */
-const SSL_IFACE = 'ssl.root';
+/**
+ * The interface FortiOS gives SSL-VPN users of a VDOM: `ssl.root`, or `ssl.<vdom>`
+ * in another VDOM. A firewall policy from it that accepts lets them through.
+ */
+export const sslInterface = (vdom: string | undefined) => `ssl.${vdom || 'root'}`;
 /** Most SSL-VPN policies listed. */
 const MAX_SSL_POLICIES = 50;
 
 /**
  * How exposed SSL-VPN is. listening: on, a source interface and an enabled
- * ssl.root policy; listening-no-policy: on and a source interface but no
- * enabled ssl.root policy; configured-not-listening: on but no source
- * interface (FortiOS 7.4+ leaves status on by default); off; unknown: a read
- * it needs failed or was cut, so it is not guessed.
+ * accept policy from the SSL-VPN interface; listening-no-policy: on and a
+ * source interface but no such policy; configured-not-listening: on but no
+ * source interface (FortiOS 7.4+ leaves status on by default); off; unknown:
+ * a read it needs failed or was cut, so it is not guessed.
  */
 export type SslExposure = 'listening' | 'listening-no-policy' | 'configured-not-listening' | 'off' | 'unknown';
 
-function sslExposure(cfgGot: Got, polGot: Got | undefined, active: number, polWhole: boolean): { exposure: SslExposure; exposureNote: string } {
+function sslExposure(cfgGot: Got, polGot: Got | undefined, allowing: number, polWhole: boolean, iface: string): { exposure: SslExposure; exposureNote: string } {
   const { cfg, ifaces, isOn, listening } = sslSettings(cfgGot);
   if (!cfg) {
     return {
@@ -468,28 +471,32 @@ function sslExposure(cfgGot: Got, polGot: Got | undefined, active: number, polWh
       exposureNote: `${at}, but the firewall policies could not be read (${polGot ? polGot.fail.reason : 'not read'}), ${either}.`,
     };
   }
-  if (active) {
+  if (allowing) {
     return {
       exposure: 'listening',
-      exposureNote: `${at} and ${plural(active, 'enabled firewall policy')} from ${SSL_IFACE} ${active === 1 ? 'lets' : 'let'} its users through.`,
+      exposureNote: `${at} and ${plural(allowing, 'enabled accept policy')} from ${iface} ${allowing === 1 ? 'lets' : 'let'} its users through.`,
     };
   }
   if (polWhole) {
     return {
       exposure: 'listening-no-policy',
-      exposureNote: `${at}, but no enabled firewall policy has source interface ${SSL_IFACE}, so users who log in reach nothing; the login page may still answer.`,
+      exposureNote: `${at}, but no enabled accept policy has source interface ${iface}, so users who log in reach nothing; the login page may still answer.`,
     };
   }
   return {
     exposure: 'unknown',
-    exposureNote: `${at}; the firewall policy list was cut before an enabled ${SSL_IFACE} policy was found, ${either}.`,
+    exposureNote: `${at}; the firewall policy list was cut before an enabled accept policy from ${iface} was found, ${either}.`,
   };
 }
 
-function sslSection(cfgGot: Got, liveGot: Got, polGot: Got | undefined) {
+/** `vdom`: the VDOM the reads answered for (its SSL-VPN interface is `ssl.<vdom>`). */
+function sslSection(cfgGot: Got, liveGot: Got, polGot: Got | undefined, vdom: string | undefined) {
   const { cfg, ifaces, isOn, listening } = sslSettings(cfgGot);
-  const matched = polGot?.ok ? polGot.res.rows.filter((p) => names(p.srcintf).some((n) => n.toLowerCase() === SSL_IFACE)) : [];
-  const active = matched.filter((p) => enabled(p.status));
+  const iface = sslInterface((polGot?.ok ? polGot.res.vdom : undefined) ?? vdom);
+  const matched = polGot?.ok ? polGot.res.rows.filter((p) => names(p.srcintf).some((n) => n.toLowerCase() === iface.toLowerCase())) : [];
+  const switchedOn = matched.filter((p) => enabled(p.status));
+  // Only an accept policy lets users through; deny (or anything else) blocks them.
+  const allowing = switchedOn.filter((p) => p.action === 'accept');
   const polWhole = !!polGot?.ok && !polGot.res.truncated && !polGot.res.nestedCut;
   const reads: [string, FortiosResult | undefined][] = [
     [cfgGot.read, cfgGot.ok ? cfgGot.res : undefined],
@@ -506,15 +513,17 @@ function sslSection(cfgGot: Got, liveGot: Got, polGot: Got | undefined) {
     liveError: liveGot.ok ? undefined : liveGot.fail,
     policiesError: polGot && !polGot.ok ? polGot.fail : undefined,
     ...cutInfo(reads),
-    ...sslExposure(cfgGot, polGot, active.length, polWhole),
+    ...sslExposure(cfgGot, polGot, allowing.length, polWhole, iface),
     enabled: isOn,
     port: num(cfg?.port),
     sourceInterfaces: cfg ? ifaces : undefined,
     listensOn: ifaces.length ? ifaces : undefined,
     policies: polGot?.ok
       ? compact({
-          count: active.length,
-          disabled: matched.length - active.length || undefined,
+          interface: iface,
+          count: allowing.length,
+          notAccept: switchedOn.length - allowing.length || undefined,
+          disabled: matched.length - switchedOn.length || undefined,
           complete: polWhole ? undefined : false,
           list: matched.slice(0, MAX_SSL_POLICIES).map((p) => compact({ id: num(p.policyid), name: text(p.name, 80), status: text(p.status, 10), action: text(p.action, 10) })),
           more: matched.length > MAX_SSL_POLICIES ? `${matched.length - MAX_SSL_POLICIES} more not listed` : undefined,
@@ -522,7 +531,7 @@ function sslSection(cfgGot: Got, liveGot: Got, polGot: Got | undefined) {
       : undefined,
     policiesNote: cfg && !listening ? 'Firewall policies not read: SSL-VPN is not listening on any interface.' : undefined,
     usersConnected: liveGot.ok ? liveGot.res.rows.length : undefined,
-    note: `Audit SSL-VPN on exposure, not enabled: enabled is only the status setting, and on FortiOS 7.4 and later it is on by default even when SSL-VPN has no source interface and listens nowhere. policies.count: enabled firewall policies with source interface ${SSL_IFACE}. Only how many users are connected is read; no user names or addresses.`,
+    note: `Audit SSL-VPN on exposure, not enabled: enabled is only the status setting, and on FortiOS 7.4 and later it is on by default even when SSL-VPN has no source interface and listens nowhere. policies.count: enabled accept policies with source interface ${iface} (notAccept: enabled ones that deny; disabled: switched off). Only how many users are connected is read; no user names or addresses.`,
   });
   if (!cfgGot.ok && !liveGot.ok) return { ...cfgGot.fail, ...section };
   return section;
@@ -1224,7 +1233,7 @@ async function getVpn(args: Raw, api: Api) {
           tunnels: shownTunnels.slice(0, maxRows),
         }),
     bgp: bgp.section,
-    sslVpn: sslSection(sslGot, sslLiveGot, polGot),
+    sslVpn: sslSection(sslGot, sslLiveGot, polGot, ctx.meta.vdom ?? vdom),
   });
 }
 
@@ -1232,7 +1241,7 @@ export const VPN_SPECS: ToolSpec[] = [
   {
     name: 'forticloud_get_vpn',
     description:
-      "Whether one FortiGate's IPsec VPN failover is set up right and would take over, read live from the device through FortiGate Cloud (read-only FortiOS API). Per tunnel: phase 1 (interface, remote gateway, type, IKE version, mode-cfg, monitor = this tunnel is the backup of that primary, monitor hold-down, DPD mode/retry count/interval, idle timeout, auto-negotiate, keepalive, net-device, add-route, exchange-interface-ip, ADVPN), phase 2 selectors with auto-negotiate and keepalive, live state (up, partially up or down, per phase 2, bytes in and out), the static routes over it (distance, priority) and the BGP neighbors over it (state). pairs: each primary/backup pair from monitor, its state (primary up and backup idle is healthy) and problems (both down, backup up while the primary is up, DPD off on the primary, no route using the backup). summary.sites: one plain line per remote site saying whether failover should work. Also BGP neighbors (remote AS, interface, state) and SSL-VPN. sslVpn.exposure is listening (status on, a source interface and an enabled firewall policy from ssl.root), listening-no-policy, configured-not-listening (on but no source interface, so not reachable), off, or unknown (a read it needs failed or was cut); with the source interfaces, port, the ssl.root policies (count, IDs, names) and users connected. Audit SSL-VPN on sslVpn.exposure, not sslVpn.enabled: on FortiOS 7.4 and later status is on by default even when SSL-VPN listens nowhere. SD-WAN member tunnels are flagged; their health checks and SLA are in forticloud_get_routing. Each read reports on its own when it is not supported, denied, rate limited or truncated. Never returns pre-shared keys, certificates or passwords.",
+      "Whether one FortiGate's IPsec VPN failover is set up right and would take over, read live from the device through FortiGate Cloud (read-only FortiOS API). Per tunnel: phase 1 (interface, remote gateway, type, IKE version, mode-cfg, monitor = this tunnel is the backup of that primary, monitor hold-down, DPD mode/retry count/interval, idle timeout, auto-negotiate, keepalive, net-device, add-route, exchange-interface-ip, ADVPN), phase 2 selectors with auto-negotiate and keepalive, live state (up, partially up or down, per phase 2, bytes in and out), the static routes over it (distance, priority) and the BGP neighbors over it (state). pairs: each primary/backup pair from monitor, its state (primary up and backup idle is healthy) and problems (both down, backup up while the primary is up, DPD off on the primary, no route using the backup). summary.sites: one plain line per remote site saying whether failover should work. Also BGP neighbors (remote AS, interface, state) and SSL-VPN. sslVpn.exposure is listening (status on, a source interface and an enabled accept policy from the SSL-VPN interface, ssl.root or ssl.<vdom>), listening-no-policy, configured-not-listening (on but no source interface, so not reachable), off, or unknown (a read it needs failed or was cut); with the source interfaces, port, those policies (count, IDs, names) and users connected. Audit SSL-VPN on sslVpn.exposure, not sslVpn.enabled: on FortiOS 7.4 and later status is on by default even when SSL-VPN listens nowhere. SD-WAN member tunnels are flagged; their health checks and SLA are in forticloud_get_routing. Each read reports on its own when it is not supported, denied, rate limited or truncated. Never returns pre-shared keys, certificates or passwords.",
     params: {
       serial: { type: 'string', description: 'The FortiGate serial number, e.g. FGT60FTK00000000.', required: true, maxLength: 40 },
       tunnel: { type: 'string', description: 'Only this IPsec tunnel (phase 1 name) and the other tunnels to the same site (its primary or backup).', maxLength: 35 },
