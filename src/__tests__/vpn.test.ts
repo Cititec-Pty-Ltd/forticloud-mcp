@@ -99,6 +99,12 @@ const HEALTHY: Record<string, Route | Response> = {
   'cmdb/router/static': json(envelope([route(1, 'to-hq-fibre', 10), route(2, 'to-hq-4g', 15), route(3, 'wan1', 10, '0.0.0.0 0.0.0.0')])),
 };
 
+/** Firewall policies: one from SSL-VPN users, one LAN to WAN. Addresses and users must not come back. */
+const POLICIES = [
+  { policyid: 7, name: 'ssl-to-lan', srcintf: [{ name: 'ssl.root' }], dstintf: [{ name: 'lan' }], srcaddr: [{ name: 'SECRET-addr' }], groups: [{ name: 'example-ssl-group' }], status: 'enable', action: 'accept' },
+  { policyid: 1, name: 'lan-to-wan', srcintf: [{ name: 'lan' }], dstintf: [{ name: 'wan1' }], status: 'enable', action: 'accept' },
+];
+
 /** A FortiGate with the healthy pair; each scenario overrides the reads that differ. */
 function vpnRoutes(sn: string, reads: Record<string, Route | Response>) {
   const base: Record<string, Route | Response> = {
@@ -110,6 +116,7 @@ function vpnRoutes(sn: string, reads: Record<string, Route | Response>) {
     [FOS(sn, 'monitor/router/bgp/neighbors')]: json(envelope([])),
     [FOS(sn, 'cmdb/vpn.ssl/settings')]: json(envelope({ status: 'enable', port: 10443, 'source-interface': [{ name: 'wan1' }], servercert: 'SECRET-sslcert' })),
     [FOS(sn, 'monitor/vpn/ssl')]: json(envelope([{ index: 0, user_name: 'example-ssl-user', remote_host: '198.51.100.77', last_login_time: 'x' }])),
+    [FOS(sn, 'cmdb/firewall/policy')]: json(envelope(POLICIES)),
   };
   const out: Record<string, Route | Response> = { ...base };
   for (const [path, r] of Object.entries({ ...HEALTHY, ...reads })) out[FOS(sn, path)] = r;
@@ -209,7 +216,16 @@ describe('forticloud_get_vpn', () => {
       routes: 'cmdb router/static',
       sdwanMembers: 'monitor virtual-wan/members',
     });
-    expect(out.sslVpn).toMatchObject({ enabled: true, port: 10443, listensOn: ['wan1'], usersConnected: 1 });
+    expect(out.sslVpn).toMatchObject({
+      exposure: 'listening',
+      enabled: true,
+      port: 10443,
+      sourceInterfaces: ['wan1'],
+      listensOn: ['wan1'],
+      policies: { count: 1, list: [{ id: 7, name: 'ssl-to-lan', status: 'enable', action: 'accept' }] },
+      usersConnected: 1,
+    });
+    expect(out.sslVpn.source).toEqual({ configured: 'cmdb vpn.ssl/settings', live: 'monitor vpn/ssl', policies: 'cmdb firewall/policy' });
     expect(out.bgp).toMatchObject({ total: 0, neighbors: [] });
   });
 
@@ -392,7 +408,10 @@ describe('forticloud_get_vpn', () => {
     expect(bgp).toEqual({ neighbor: [{ ip: '192.0.2.9' }] });
     const ssl = filterFortios(envelope({ status: 'enable', servercert: 'SECRET-y' }), FORTIOS_ENDPOINTS.sslVpnConfig).rows[0];
     expect(ssl).toEqual({ status: 'enable' });
-    const fields = ['vpnPhase1', 'vpnPhase2', 'vpnIpsecLive', 'bgpConfig', 'bgpLive', 'sslVpnConfig', 'sslVpnLive'].flatMap((e) =>
+    const pol = filterFortios(envelope(POLICIES), FORTIOS_ENDPOINTS.firewallPolicies).rows[0];
+    expect(pol).toEqual({ policyid: 7, name: 'ssl-to-lan', srcintf: [{ name: 'ssl.root' }], status: 'enable', action: 'accept' });
+    expect(textOf(res)).not.toContain('example-ssl-group');
+    const fields = ['vpnPhase1', 'vpnPhase2', 'vpnIpsecLive', 'bgpConfig', 'bgpLive', 'sslVpnConfig', 'sslVpnLive', 'firewallPolicies'].flatMap((e) =>
       JSON.stringify(FORTIOS_ENDPOINTS[e as keyof typeof FORTIOS_ENDPOINTS].fields).match(/"[^"]+":/g)!.map((k) => k.slice(1, -2))
     );
     expect(fields.filter((n) => SECRET_NAME.test(n))).toEqual([]);
@@ -561,7 +580,9 @@ describe('forticloud_get_vpn', () => {
     setFetchForTests(fn);
     await call({ serial: SN, vdom: 'customer1' });
     const fos = fortiosCalls(calls);
-    expect(fos).toHaveLength(10);
+    expect(fos).toHaveLength(11);
+    const pol = fos.find((c) => c.url.pathname.endsWith('/cmdb/firewall/policy'))!;
+    expect(pol.url.searchParams.get('format')).toBe('policyid|name|srcintf|status|action');
     expect(fos.every((c) => c.method === 'GET')).toBe(true);
     const allowed = new Set(Object.values(FORTIOS_ENDPOINTS).map((e) => `/forticloudapi/v1/fgt/${SN}/api/v2/${e.path}`));
     expect(fos.every((c) => allowed.has(c.url.pathname))).toBe(true);
@@ -1147,5 +1168,108 @@ describe('forticloud_get_vpn: review fixes', () => {
     expect(out.tunnels.tunnels[1].bgpNeighbors).toEqual(['192.0.2.250']);
     expect(out.pairs[0]).toMatchObject({ state: 'primary up, backup idle', healthy: true });
     expect(out.pairs[0].problems).toBeUndefined();
+  });
+});
+
+describe('forticloud_get_vpn: SSL-VPN exposure', () => {
+  const ssl = (settings: Record<string, unknown>, extra: Record<string, Route | Response> = {}) =>
+    vpnRoutes(SN, { 'cmdb/vpn.ssl/settings': json(envelope(settings)), ...extra });
+  const sent = (calls: Call[]) => fortiosCalls(calls).map((c) => c.url.pathname.split('/api/v2/')[1]);
+
+  it('FortiOS 7.4 with status on but no source interface: configured-not-listening, and the policies are not read', async () => {
+    const { fn, calls } = fakeForticloud(ssl({ status: 'enable', port: 443, 'source-interface': [] }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'configured-not-listening', enabled: true, port: 443, sourceInterfaces: [] });
+    expect(out.sslVpn.listensOn).toBeUndefined();
+    expect(out.sslVpn.policies).toBeUndefined();
+    expect(out.sslVpn.policiesNote).toMatch(/not listening/);
+    expect(out.sslVpn.note).toMatch(/exposure, not enabled/);
+    expect(sent(calls)).not.toContain('cmdb/firewall/policy');
+    expect(out.complete).toBeUndefined();
+  });
+
+  it('status off: off', async () => {
+    const { fn, calls } = fakeForticloud(ssl({ status: 'disable', port: 443, 'source-interface': [{ name: 'wan1' }] }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'off', enabled: false, sourceInterfaces: ['wan1'] });
+    expect(sent(calls)).not.toContain('cmdb/firewall/policy');
+  });
+
+  it('before 7.4 (no status field): a source interface means on', async () => {
+    const { fn } = fakeForticloud(ssl({ port: 10443, 'source-interface': [{ name: 'wan1' }] }));
+    setFetchForTests(fn);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'listening', enabled: true });
+    const { fn: fn2 } = fakeForticloud(ssl({ port: 10443, 'source-interface': [] }));
+    setFetchForTests(fn2);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'off', enabled: false });
+  });
+
+  it('listening with no enabled ssl.root policy: listening-no-policy; a disabled one is counted apart', async () => {
+    const pols = [
+      { policyid: 7, name: 'ssl-to-lan', srcintf: [{ name: 'ssl.root' }], status: 'disable', action: 'accept' },
+      { policyid: 1, name: 'lan-to-wan', srcintf: [{ name: 'lan' }], status: 'enable', action: 'accept' },
+    ];
+    const { fn } = fakeForticloud(ssl({ status: 'enable', port: 443, 'source-interface': [{ name: 'wan1' }] }, { 'cmdb/firewall/policy': json(envelope(pols)) }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'listening-no-policy', policies: { count: 0, disabled: 1, list: [{ id: 7, status: 'disable' }] } });
+    expect(out.sslVpn.exposureNote).toMatch(/listens on wan1 port 443, but no enabled firewall policy/);
+  });
+
+  it('a policy with ssl.root among several source interfaces counts', async () => {
+    const pols = [{ policyid: 9, name: 'remote-users', srcintf: [{ name: 'lan' }, { name: 'ssl.root' }], status: 'enable', action: 'accept' }];
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json(envelope(pols)) }));
+    setFetchForTests(fn);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'listening', policies: { count: 1, list: [{ id: 9, name: 'remote-users' }] } });
+  });
+
+  it('the policy read denied: exposure unknown, said plainly, and the read is listed as unreadable', async () => {
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json({ status: 'error', http_status: 403 }, 403) }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'unknown', enabled: true, sourceInterfaces: ['wan1'], policiesError: { read: 'cmdb firewall/policy', reason: 'permission_denied' } });
+    expect(out.sslVpn.exposureNote).toMatch(/could not be read \(permission_denied\), so exposure is listening or listening-no-policy/);
+    expect(out.sslVpn.policies).toBeUndefined();
+    expect(out.complete).toBe(false);
+    expect(out.unreadable).toEqual([{ read: 'cmdb firewall/policy', reason: 'permission_denied' }]);
+  });
+
+  it('the policy read rate-limited: exposure unknown with the retry time', async () => {
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json({}, 429, { 'Retry-After': '60' }) }));
+    setFetchForTests(fn);
+    const res = await call({ serial: SN });
+    expect(res.isError).toBeFalsy();
+    const out = dataOf(res);
+    expect(out.sslVpn).toMatchObject({ exposure: 'unknown', policiesError: { reason: 'rate_limited', retryAfterSeconds: 60 } });
+    expect(out.rateLimited).toMatchObject({ retryAfterSeconds: 60 });
+  });
+
+  it('the policy endpoint not supported: exposure unknown', async () => {
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': notFound }));
+    setFetchForTests(fn);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'unknown', policiesError: { reason: 'not_supported' } });
+  });
+
+  it('a cut policy list with no enabled ssl.root policy in it: unknown, not listening-no-policy', async () => {
+    const cap = FORTIOS_ENDPOINTS.firewallPolicies.maxItems;
+    const pols = Array.from({ length: cap + 1 }, (_, i) => ({ policyid: i + 1, name: `p${i + 1}`, srcintf: [{ name: 'lan' }], status: 'enable', action: 'accept' }));
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json(envelope(pols)) }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'unknown', policies: { count: 0, complete: false } });
+    expect(out.sslVpn.exposureNote).toMatch(/was cut/);
+    expect(out.truncatedReads).toEqual(['cmdb firewall/policy']);
+  });
+
+  it('the SSL-VPN settings unreadable: exposure unknown and the policies are not read', async () => {
+    const { fn, calls } = fakeForticloud(vpnRoutes(SN, { 'cmdb/vpn.ssl/settings': json({ status: 'error', http_status: 403 }, 403) }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'unknown', configuredError: { reason: 'permission_denied' } });
+    expect(out.sslVpn.enabled).toBeUndefined();
+    expect(out.sslVpn.sourceInterfaces).toBeUndefined();
+    expect(sent(calls)).not.toContain('cmdb/firewall/policy');
   });
 });

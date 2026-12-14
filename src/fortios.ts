@@ -569,6 +569,19 @@ export const FORTIOS_ENDPOINTS = {
     fields: { index: true },
   },
   /**
+   * Firewall policies, only to find the ones from SSL-VPN users (srcintf `ssl.root`):
+   * ID, name, source interfaces, status and action. Addresses, users, groups and
+   * comments are not kept. `format` asks FortiOS for these fields only, to keep a
+   * long policy list small; the allowlist still applies.
+   */
+  firewallPolicies: {
+    path: 'cmdb/firewall/policy',
+    results: 'list',
+    query: { format: 'policyid|name|srcintf|status|action' },
+    maxItems: 10_000,
+    fields: { policyid: true, name: true, srcintf: { name: true }, status: true, action: true },
+  },
+  /**
    * Management access settings from `system global` (forticloud_get_admin_access): the admin
    * ports, telnet, HTTP to HTTPS redirect, idle timeout, lockout and the maintainer account.
    * Nothing else from `system global` is kept.
