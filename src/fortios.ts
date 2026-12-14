@@ -581,6 +581,13 @@ export const FORTIOS_ENDPOINTS = {
     maxItems: 10_000,
     fields: { policyid: true, name: true, srcintf: { name: true }, status: true, action: true },
   },
+  /** Interface zones (name and member interfaces), to find a zone that holds the SSL-VPN interface. */
+  zones: {
+    path: 'cmdb/system/zone',
+    results: 'list',
+    maxItems: 500,
+    fields: { name: true, interface: { 'interface-name': true } },
+  },
   /**
    * Management access settings from `system global` (forticloud_get_admin_access): the admin
    * ports, telnet, HTTP to HTTPS redirect, idle timeout, lockout and the maintainer account.

@@ -117,6 +117,7 @@ function vpnRoutes(sn: string, reads: Record<string, Route | Response>) {
     [FOS(sn, 'cmdb/vpn.ssl/settings')]: json(envelope({ status: 'enable', port: 10443, 'source-interface': [{ name: 'wan1' }], servercert: 'SECRET-sslcert' })),
     [FOS(sn, 'monitor/vpn/ssl')]: json(envelope([{ index: 0, user_name: 'example-ssl-user', remote_host: '198.51.100.77', last_login_time: 'x' }])),
     [FOS(sn, 'cmdb/firewall/policy')]: json(envelope(POLICIES)),
+    [FOS(sn, 'cmdb/system/zone')]: json(envelope([{ name: 'lan-zone', interface: [{ 'interface-name': 'lan' }] }])),
   };
   const out: Record<string, Route | Response> = { ...base };
   for (const [path, r] of Object.entries({ ...HEALTHY, ...reads })) out[FOS(sn, path)] = r;
@@ -225,7 +226,7 @@ describe('forticloud_get_vpn', () => {
       policies: { count: 1, list: [{ id: 7, name: 'ssl-to-lan', status: 'enable', action: 'accept' }] },
       usersConnected: 1,
     });
-    expect(out.sslVpn.source).toEqual({ configured: 'cmdb vpn.ssl/settings', live: 'monitor vpn/ssl', policies: 'cmdb firewall/policy' });
+    expect(out.sslVpn.source).toEqual({ configured: 'cmdb vpn.ssl/settings', live: 'monitor vpn/ssl', policies: 'cmdb firewall/policy', zones: 'cmdb system/zone' });
     expect(out.bgp).toMatchObject({ total: 0, neighbors: [] });
   });
 
@@ -411,7 +412,7 @@ describe('forticloud_get_vpn', () => {
     const pol = filterFortios(envelope(POLICIES), FORTIOS_ENDPOINTS.firewallPolicies).rows[0];
     expect(pol).toEqual({ policyid: 7, name: 'ssl-to-lan', srcintf: [{ name: 'ssl.root' }], status: 'enable', action: 'accept' });
     expect(textOf(res)).not.toContain('example-ssl-group');
-    const fields = ['vpnPhase1', 'vpnPhase2', 'vpnIpsecLive', 'bgpConfig', 'bgpLive', 'sslVpnConfig', 'sslVpnLive', 'firewallPolicies'].flatMap((e) =>
+    const fields = ['vpnPhase1', 'vpnPhase2', 'vpnIpsecLive', 'bgpConfig', 'bgpLive', 'sslVpnConfig', 'sslVpnLive', 'firewallPolicies', 'zones'].flatMap((e) =>
       JSON.stringify(FORTIOS_ENDPOINTS[e as keyof typeof FORTIOS_ENDPOINTS].fields).match(/"[^"]+":/g)!.map((k) => k.slice(1, -2))
     );
     expect(fields.filter((n) => SECRET_NAME.test(n))).toEqual([]);
@@ -580,7 +581,7 @@ describe('forticloud_get_vpn', () => {
     setFetchForTests(fn);
     await call({ serial: SN, vdom: 'customer1' });
     const fos = fortiosCalls(calls);
-    expect(fos).toHaveLength(11);
+    expect(fos).toHaveLength(12);
     const pol = fos.find((c) => c.url.pathname.endsWith('/cmdb/firewall/policy'))!;
     expect(pol.url.searchParams.get('format')).toBe('policyid|name|srcintf|status|action');
     expect(fos.every((c) => c.method === 'GET')).toBe(true);
@@ -1238,6 +1239,43 @@ describe('forticloud_get_vpn: SSL-VPN exposure', () => {
     expect(out.sslVpn).toMatchObject({ exposure: 'listening', policies: { interface: 'ssl.customer1', count: 1, list: [{ id: 3 }] } });
     expect(out.sslVpn.policies.list).toHaveLength(1);
     expect(out.sslVpn.exposureNote).toMatch(/from ssl\.customer1 lets/);
+  });
+
+  it('a policy from a zone that holds ssl.root, or from any, counts', async () => {
+    const zonePol = [{ policyid: 5, name: 'remote-zone-to-lan', srcintf: [{ name: 'remote-zone' }], status: 'enable', action: 'accept' }];
+    const { fn } = fakeForticloud(
+      vpnRoutes(SN, {
+        'cmdb/firewall/policy': json(envelope(zonePol)),
+        'cmdb/system/zone': json(envelope([{ name: 'remote-zone', interface: [{ 'interface-name': 'ssl.root' }, { 'interface-name': 'to-hq-fibre' }] }])),
+      })
+    );
+    setFetchForTests(fn);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'listening', policies: { zones: ['remote-zone'], count: 1, list: [{ id: 5 }] } });
+
+    const anyPol = [{ policyid: 6, name: 'any-to-lan', srcintf: [{ name: 'any' }], status: 'enable', action: 'accept' }];
+    const { fn: fn2 } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json(envelope(anyPol)) }));
+    setFetchForTests(fn2);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'listening', policies: { count: 1, list: [{ id: 6 }] } });
+  });
+
+  it('the zone read denied: unknown when no policy names ssl.root, still listening when one does', async () => {
+    const denied = json({ status: 'error', http_status: 403 }, 403);
+    const lanOnly = [{ policyid: 1, name: 'lan-to-wan', srcintf: [{ name: 'lan' }], status: 'enable', action: 'accept' }];
+    const { fn } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json(envelope(lanOnly)), 'cmdb/system/zone': denied }));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sslVpn).toMatchObject({ exposure: 'unknown', zonesError: { read: 'cmdb system/zone', reason: 'permission_denied' } });
+    expect(out.sslVpn.exposureNote).toMatch(/zones could not be read in full \(permission_denied\)/);
+    expect(out.unreadable).toEqual([{ read: 'cmdb system/zone', reason: 'permission_denied' }]);
+
+    const { fn: fn2 } = fakeForticloud(vpnRoutes(SN, { 'cmdb/system/zone': denied }));
+    setFetchForTests(fn2);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'listening', policies: { count: 1 } });
+
+    // No zones endpoint on this FortiOS: nothing to rule out.
+    const { fn: fn3 } = fakeForticloud(vpnRoutes(SN, { 'cmdb/firewall/policy': json(envelope(lanOnly)), 'cmdb/system/zone': notFound }));
+    setFetchForTests(fn3);
+    expect(dataOf(await call({ serial: SN })).sslVpn).toMatchObject({ exposure: 'listening-no-policy' });
   });
 
   it('a policy with ssl.root among several source interfaces counts', async () => {
