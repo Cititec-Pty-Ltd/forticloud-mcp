@@ -229,7 +229,8 @@ describe('forticloud_get_routing', () => {
     expect(out.fortios).toEqual({ version: 'v7.4.4', build: 2662, vdom: 'root' });
     expect(out.complete).toBeUndefined();
     expect(out.summary.failover).toBe('sdwan');
-    expect(out.summary.text).toMatch(/^SD-WAN \(enabled\) with 2 members \(wan1, wan2\) and 1 health check \(internet -> 192\.0\.2\.53 192\.0\.2\.54 ping on wan1, wan2\)/);
+    expect(out.summary.text).toMatch(/^SD-WAN \(enabled\) with 2 members \(wan1, wan2\) and 1 health check \(internet -> 192\.0\.2\.53, 192\.0\.2\.54 ping on wan1, wan2\)/);
+    expect(out.summary.text).toContain('Rules: voice-via-wan1 Lowest Cost (SLA) (internet).');
     expect(out.summary.text).toMatch(/The default route uses SD-WAN: SD-WAN zone virtual-wan-link/);
     expect(out.summary.activeDefaultRoute).toBe('wan1 via 198.51.100.1 (distance 1, priority 1)');
     // The SD-WAN default route, one path per member.
@@ -245,7 +246,7 @@ describe('forticloud_get_routing', () => {
     expect(s.members[0]).toMatchObject({ seq: 1, interface: 'wan1', gateway: '198.51.100.1', priority: 1, weight: 1, status: 'enable', live: { link: 'up', state: 'up', sessions: 120 } });
     expect(s.members[1].live).toMatchObject({ state: 'down' });
     const hc = s.healthChecks[0];
-    expect(hc).toMatchObject({ name: 'internet', protocol: 'ping', members: ['wan1', 'wan2'], updateStaticRoute: 'enable' });
+    expect(hc).toMatchObject({ name: 'internet', servers: ['192.0.2.53', '192.0.2.54'], protocol: 'ping', members: ['wan1', 'wan2'], updateStaticRoute: 'enable' });
     expect(hc.sla).toEqual([{ id: 1, latencyThresholdMs: 250, jitterThresholdMs: 50, packetLossThresholdPercent: 5 }]);
     expect(hc.live).toEqual([
       expect.objectContaining({ interface: 'wan1', state: 'up', latencyMs: 4.21, jitterMs: 0.3, packetLossPercent: 0, slaTargetsMet: [1] }),
@@ -256,6 +257,7 @@ describe('forticloud_get_routing', () => {
       id: 1,
       name: 'voice-via-wan1',
       mode: 'sla',
+      modeLabel: 'Lowest Cost (SLA)',
       source: ['all'],
       destination: ['voip-provider'],
       priorityMembers: ['wan1', 'wan2'],
@@ -564,6 +566,83 @@ describe('forticloud_get_routing', () => {
     expect(fortiosCalls(calls).some((c) => c.url.pathname.endsWith('cmdb/system/virtual-wan-link'))).toBe(false);
     expect(out.sdwan.configuredError).toMatchObject({ reason: 'rate_limited' });
     expect(out.sdwan.configuredError.error).toMatch(/not asked/);
+  });
+});
+
+describe('forticloud_get_routing: SD-WAN read fixes (live review, 21 Dec 2026)', () => {
+  // As FortiOS 7.4.13 answered on a real FortiGate: the members monitor's link reads "down" while the
+  // member carries traffic, and a health check whose quoted servers hold spaces never gets answers.
+  const REVIEW = {
+    'cmdb/system/sdwan': json(
+      envelope({
+        status: 'enable',
+        zone: [{ name: 'SDWAN' }],
+        members: [
+          { 'seq-num': 1, interface: 'wan1', zone: 'SDWAN', gateway: '198.51.100.1', priority: 1, weight: 1, status: 'enable' },
+          { 'seq-num': 2, interface: 'wan2', zone: 'SDWAN', gateway: '203.0.113.1', priority: 1, weight: 1, status: 'enable' },
+        ],
+        'health-check': [
+          { name: 'Google.com', server: '"google.com"', protocol: 'ping', members: [{ 'seq-num': 0 }], sla: [{ id: 1, 'latency-threshold': 5, 'jitter-threshold': 5, 'packetloss-threshold': 0 }], 'update-static-route': 'enable' },
+          { name: 'Default_Office_365', server: '" 8.8.8.8 " " 1.1.1.1 "', protocol: 'ping', members: [{ 'seq-num': 0 }], 'update-static-route': 'enable' },
+        ],
+        service: [{ id: 1, name: 'SDWAN', mode: 'priority', 'priority-members': [{ 'seq-num': 1 }, { 'seq-num': 2 }], 'health-check': [{ name: 'Google.com' }] }],
+      })
+    ),
+    'monitor/virtual-wan/health-check': json(
+      envelope({
+        'Google.com': {
+          wan1: { status: 'up', latency: 8.4, jitter: 5.4, packet_loss: 1, sla_targets_met: [] },
+          wan2: { status: 'up', latency: 29.4, jitter: 6.2, packet_loss: 0, sla_targets_met: [] },
+        },
+        Default_Office_365: { wan1: { status: 'down' }, wan2: { status: 'down' } },
+      })
+    ),
+    'monitor/virtual-wan/members': json(envelope({ wan1: { interface: 'wan1', link: 'down', session: 518 }, wan2: { interface: 'wan2', link: 'down', session: 36 } })),
+    'cmdb/router/static': json(envelope([{ 'seq-num': 4, dst: '0.0.0.0 0.0.0.0', 'sdwan-zone': [{ name: 'SDWAN' }], distance: 1, priority: 1, status: 'enable' }])),
+    'monitor/router/ipv4': json(envelope([connected, liveDefault('wan1', '198.51.100.1', 1, 1), liveDefault('wan2', '203.0.113.1', 1, 1)])),
+  };
+
+  it('member link comes from the interface monitor; padded servers and a silent check are called out, not counted as links down', async () => {
+    const { fn } = fakeForticloud(routingRoutes(SN, REVIEW));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.sdwan.members.map((m: any) => m.live.link)).toEqual(['up', 'up']);
+    expect(out.sdwan.members[0].live.sessions).toBe(518);
+    const o365 = out.sdwan.healthChecks.find((h: any) => h.name === 'Default_Office_365');
+    expect(o365.servers).toEqual(['8.8.8.8', '1.1.1.1']);
+    expect(o365.serverWarning).toContain('spaces inside its quotes');
+    expect(o365.liveNote).toContain('not getting answers');
+    expect(out.sdwan.healthChecks[0].servers).toEqual(['google.com']);
+    expect(out.sdwan.rules[0]).toMatchObject({ mode: 'priority', modeLabel: 'Best Quality' });
+    // Both paths stay active: the silent check is not a reason.
+    expect(out.summary.defaultRoutes.map((r: any) => r.state)).toEqual(['active', 'active']);
+    const t = out.summary.text;
+    expect(t).toContain('Rules: SDWAN Best Quality (Google.com).');
+    expect(t).toContain("is not an SLA rule, so the health checks' SLA targets do not steer it");
+    expect(t).toContain('Health check Default_Office_365 has a server with spaces inside its quotes');
+    expect(t).toContain("No member meets health check Google.com's SLA targets.");
+  });
+
+  it('a silent check with no other check to compare is still a link down', async () => {
+    const only = {
+      ...REVIEW,
+      'monitor/virtual-wan/health-check': json(envelope({ Default_Office_365: { wan1: { status: 'up', latency: 8 }, wan2: { status: 'down', packet_sent: 50, packet_received: 0 } } })),
+      'monitor/router/ipv4': json(envelope([connected, liveDefault('wan1', '198.51.100.1', 1, 1)])),
+    };
+    const { fn } = fakeForticloud(routingRoutes(SN, only));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    const o365 = out.sdwan.healthChecks.find((h: any) => h.name === 'Default_Office_365');
+    expect(o365.liveNote).toBeUndefined();
+    expect(out.summary.defaultRoutes.find((r: any) => r.interface === 'wan2').reason).toContain('Default_Office_365 reports wan2 down');
+  });
+
+  it('parses quoted, unquoted and empty server values', async () => {
+    const { parseServers } = await import('../tools/routing.js');
+    expect(parseServers('"a.example" "b.example"')).toEqual({ servers: ['a.example', 'b.example'], padded: [] });
+    expect(parseServers('192.0.2.1 192.0.2.2')).toEqual({ servers: ['192.0.2.1', '192.0.2.2'], padded: [] });
+    expect(parseServers('" 8.8.8.8 "')).toEqual({ servers: ['8.8.8.8'], padded: ['8.8.8.8'] });
+    expect(parseServers(undefined)).toEqual({ servers: [], padded: [] });
   });
 });
 
