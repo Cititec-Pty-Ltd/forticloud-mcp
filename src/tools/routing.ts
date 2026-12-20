@@ -234,6 +234,8 @@ function probe(l: Raw) {
     latencyMs: num(l.latency),
     jitterMs: num(l.jitter),
     packetLossPercent: num(l.packet_loss),
+    packetsSent: num(l.packet_sent),
+    packetsReceived: num(l.packet_received),
     slaTargetsMet: Array.isArray(l.sla_targets_met) ? l.sla_targets_met : undefined,
     stateChanged: timeIn(num(l.state_changed)),
   });
@@ -304,13 +306,48 @@ function linkMonitorSection(cfg: Got, live: Got, monitors: (Raw & LinkMonitor)[]
   });
 }
 
+/**
+ * A health check's servers. FortiOS 7.x keeps several as one string of quoted values
+ * ('"8.8.8.8" "1.1.1.1"'); older versions keep one plain value. Returns each server, and the ones
+ * whose quotes hold leading or trailing spaces (FortiOS then looks the value up as a host name, which
+ * fails, so the check never gets an answer).
+ */
+export function parseServers(v: unknown): { servers: string[]; padded: string[] } {
+  const raw = typeof v === 'string' ? v : '';
+  const servers: string[] = [];
+  const padded: string[] = [];
+  for (const m of raw.matchAll(/"([^"]*)"|(\S+)/g)) {
+    const value = m[1] ?? m[2] ?? '';
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    servers.push(trimmed.slice(0, 100));
+    if (m[1] !== undefined && trimmed !== value) padded.push(trimmed.slice(0, 100));
+  }
+  return { servers, padded };
+}
+
+/** The GUI's name for an SD-WAN rule mode. */
+export const RULE_MODE: Record<string, string> = {
+  auto: 'Auto',
+  manual: 'Manual',
+  priority: 'Best Quality',
+  sla: 'Lowest Cost (SLA)',
+  'load-balance': 'Maximize Bandwidth (SLA)',
+};
+
+/** Every member reads down and none has a latency or an answered probe: the check is not getting answers. */
+export function notProbing(live: Raw[] | undefined): boolean {
+  return !!live?.length && live.every((l) => /^(down|dead|error)$/i.test(String(l.state ?? '')) && l.latencyMs === undefined && !l.packetsReceived);
+}
+
 interface Sdwan {
   enabled?: boolean;
   members: { seq?: number; interface?: string; zone?: string; status?: string; gateway?: string; priority?: number; weight?: number }[];
-  healthChecks: { name?: string; server?: string; protocol?: string; members?: string[]; updateStaticRoute?: string }[];
+  healthChecks: { name?: string; servers?: string[]; protocol?: string; members?: string[]; updateStaticRoute?: string; live?: Raw[]; sla?: Raw[]; paddedServers?: string[] }[];
+  rules: { name?: string; mode?: string; modeLabel?: string; healthChecks?: string[] }[];
 }
 
-function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Got, maxRows: number): { section: Raw; sdwan?: Sdwan } {
+function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Got, maxRows: number, links?: Map<string, boolean>): { section: Raw; sdwan?: Sdwan } {
   const cfg = cfgGot.ok ? (cfgGot.res.rows[0] ?? {}) : undefined;
   const hcLive = groupByName(hcGot.ok ? hcGot.res.rows : []);
   const memLive = new Map<string, Raw>();
@@ -334,9 +371,19 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
       weight: num(m.weight),
       status: text(m.status, 10),
       comment: text(m.comment, 200),
-      live: l
-        ? compact({ link: text(l.link, 20), state: text(l.status, 20), sessions: num(l.session), txBandwidth: num(l.tx_bandwidth), rxBandwidth: num(l.rx_bandwidth), stateChanged: timeIn(num(l.state_changed)) })
-        : undefined,
+      // The link state comes from monitor system/interface: the members monitor's own link field
+      // reads "down" on FortiOS 7.4 while the member carries traffic, so it is not used.
+      live:
+        l || (iface && links?.has(iface))
+          ? compact({
+              link: iface && links?.has(iface) ? (links.get(iface) ? 'up' : 'down') : undefined,
+              state: text(l?.status, 20),
+              sessions: num(l?.session),
+              txBandwidth: num(l?.tx_bandwidth),
+              rxBandwidth: num(l?.rx_bandwidth),
+              stateChanged: timeIn(num(l?.state_changed)),
+            })
+          : undefined,
     });
   });
   const memberNames = (v: unknown) => {
@@ -350,9 +397,15 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
     const sla = list(h.sla).map((s) =>
       compact({ id: num(s.id), latencyThresholdMs: num(s['latency-threshold']), jitterThresholdMs: num(s['jitter-threshold']), packetLossThresholdPercent: num(s['packetloss-threshold']) })
     );
+    const { servers, padded } = parseServers(h.server);
+    const live = name && hcLive.has(name) ? hcLive.get(name)!.map(probe) : undefined;
+    const quiet = notProbing(live);
     return compact({
       name,
-      server: text(h.server, 200),
+      servers: servers.length ? servers : undefined,
+      serverWarning: padded.length
+        ? `server ${padded.map((x) => `"${x}"`).join(', ')} has spaces inside its quotes; FortiOS looks it up as a host name, which fails, so this check gets no answers. Remove the spaces.`
+        : undefined,
       protocol: text(h.protocol, 30),
       port: num(h.port) || undefined,
       detectMode: text(h['detect-mode'], 20),
@@ -363,7 +416,11 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
       sla: sla.length ? sla : undefined,
       updateStaticRoute: text(h['update-static-route'], 10),
       updateCascadeInterface: text(h['update-cascade-interface'], 10),
-      live: name && hcLive.has(name) ? hcLive.get(name)!.map(probe) : undefined,
+      live,
+      liveNote: quiet
+        ? 'Every member reads down with no latency and no answered probe: the check is not getting answers (check its servers and protocol). This alone does not show the links are down; routes are not taken out for it here.'
+        : undefined,
+      paddedServers: padded.length ? padded : undefined,
     });
   });
   // Live health checks with no configured entry (the settings could not be read).
@@ -380,6 +437,7 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
       name: text(s.name, 80),
       status: text(s.status, 10),
       mode: text(s.mode, 20),
+      modeLabel: RULE_MODE[String(s.mode ?? '')],
       inputDevices: names(s['input-device']).length ? names(s['input-device']) : undefined,
       source: names(s.src).length ? names(s.src) : undefined,
       destination: names(s.dst).length ? names(s.dst) : undefined,
@@ -416,7 +474,7 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
   if (!cfgGot.ok && !hcGot.ok && !memGot.ok) return { section: { ...cfgGot.fail, ...section } };
   return {
     section,
-    sdwan: cfg ? { enabled: on(cfg.status), members: members as Sdwan['members'], healthChecks: configured as Sdwan['healthChecks'] } : undefined,
+    sdwan: cfg ? { enabled: on(cfg.status), members: members as Sdwan['members'], healthChecks: configured as Sdwan['healthChecks'], rules: rules as Sdwan['rules'] } : undefined,
   };
 }
 
@@ -734,7 +792,7 @@ function summarize(input: {
     const hcs = sdwan?.healthChecks ?? [];
     const hcText = hcs.length
       ? `${plural(hcs.length, 'health check')} (${hcs
-          .map((h) => `${h.name ?? '?'}${h.server ? ` -> ${h.server}` : ''}${h.protocol ? ` ${h.protocol}` : ''} on ${h.members?.join(', ') ?? 'no members'}${h.updateStaticRoute === 'disable' ? ', update-static-route disabled' : ''}`)
+          .map((h) => `${h.name ?? '?'}${h.servers ? ` -> ${h.servers.join(', ')}` : ''}${h.protocol ? ` ${h.protocol}` : ''} on ${h.members?.join(', ') ?? 'no members'}${h.updateStaticRoute === 'disable' ? ', update-static-route disabled' : ''}`)
           .join('; ')})`
       : 'no health checks, so a member is taken out only when its link goes down';
     summary = sdwan
@@ -743,6 +801,19 @@ function summarize(input: {
     if (routesUseSdwan) summary += ` The default route uses SD-WAN: ${routeList(enabledDefaults.filter((r) => r.viaSdwan))}.`;
     else summary += ' No static default route points at SD-WAN, so SD-WAN may steer only some traffic; check the default routes below.';
     if (sdwan && !sdwan.enabled) summary += ' SD-WAN reads as disabled although a route points at it.';
+    if (sdwan?.rules.length) {
+      const modes = sdwan.rules.map((r) => `${r.name ?? '?'} ${r.modeLabel ?? r.mode ?? 'mode unknown'}${r.healthChecks ? ` (${r.healthChecks.join(', ')})` : ''}`);
+      summary += ` Rules: ${modes.join('; ')}.`;
+      const ignoring = sdwan.rules.filter((r) => r.mode === 'priority' || r.mode === 'manual');
+      if (ignoring.length && sdwan.healthChecks.some((h) => h.sla?.length))
+        summary += ` ${ignoring.map((r) => r.name ?? '?').join(', ')} ${ignoring.length === 1 ? 'is' : 'are'} not an SLA rule, so the health checks' SLA targets do not steer ${ignoring.length === 1 ? 'it' : 'them'} (Best Quality picks the best measured link; Manual uses the listed order).`;
+    }
+    for (const h of sdwan?.healthChecks ?? []) {
+      if (h.paddedServers?.length) summary += ` Health check ${h.name ?? '?'} has a server with spaces inside its quotes, so it gets no answers.`;
+      else if (notProbing(h.live)) summary += ` Health check ${h.name ?? '?'} reads every member down with no answers: the check is not working, which alone does not mean the links are down.`;
+      else if (h.sla?.length && h.live?.length && h.live.every((l) => Array.isArray(l.slaTargetsMet) && l.slaTargetsMet.length === 0))
+        summary += ` No member meets health check ${h.name ?? '?'}'s SLA targets.`;
+    }
     if (updating.length) summary += ` Link-monitors also update static routes on ${updating.map(describeLm).join(', ')}.`;
   } else if (!sdwanKnown) {
     failover = 'unknown';
@@ -845,10 +916,9 @@ async function getRouting(args: Raw, api: Api) {
   const monitors: (Raw & LinkMonitor)[] = lmGot.ok ? lmGot.res.rows.map((m) => linkMonitorRow(m, lmLive.get(String(m.name ?? '')))) : [];
   const configuredNames = new Set(lmGot.ok ? lmGot.res.rows.map((m) => String(m.name ?? '')) : []);
   for (const [name, rows] of lmLive) if (!configuredNames.has(name)) monitors.push(compact({ name: text(name, 80), live: rows.map(probe) }) as Raw & LinkMonitor);
-  const sd = sdwanSection(sdwanGot as Got & { legacy?: boolean }, hcGot, memGot, maxRows);
-
   // What the live reads say about each interface, tunnel and SD-WAN member, for the route states.
   const links = ifGot.ok ? new Map(ifGot.res.rows.filter((r) => typeof r.name === 'string' && typeof r.link === 'boolean').map((r) => [r.name as string, r.link as boolean])) : undefined;
+  const sd = sdwanSection(sdwanGot as Got & { legacy?: boolean }, hcGot, memGot, maxRows, links);
   const tunnels = ipsecGot.ok
     ? new Map(ipsecGot.res.rows.filter((t) => typeof t.name === 'string').map((t) => [t.name as string, list(t.proxyid).some((p) => p.status === 'up')]))
     : undefined;
@@ -859,6 +929,8 @@ async function getRouting(args: Raw, api: Api) {
     const name = text(r.name, 80) ?? '?';
     if (!iface || !/^(down|dead|error)$/i.test(String(r.status ?? ''))) continue;
     if (hcConfig.get(name)?.updateStaticRoute === 'disable') continue;
+    // A check that gets no answers on any member says nothing about the links.
+    if (notProbing(hcConfig.get(name)?.live)) continue;
     sdwanDown.set(iface, [...(sdwanDown.get(iface) ?? []), name]);
   }
   const liveRoutes = liveGot.ok
