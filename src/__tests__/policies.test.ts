@@ -152,6 +152,44 @@ describe('forticloud_get_firewall_policies', () => {
     expect(fortiosCalls(calls)).toHaveLength(8);
   });
 
+  it('review fixes: a cut group is unknown; exclusions stay with their group; an all-covering object is any', async () => {
+    const big = Array.from({ length: 200 }, (_, i) => `AU${i}`);
+    const policies = [
+      pol(20, { srcaddr: n('big-AU') }),
+      pol(21, { srcaddr: n('all', 'not-RU') }),
+      pol(22, { srcaddr: n('not-RU'), 'srcaddr-negate': 'enable' }),
+      pol(23, { srcaddr: n('everything', 'AU0') }),
+      pol(24, { srcaddr: n('not-RU', 'RU') }),
+    ];
+    const { fn } = fakeForticloud(
+      routes({
+        'cmdb/firewall/policy': json(envelope(policies)),
+        'cmdb/firewall/address': json(
+          envelope([
+            ...big.map((name) => ({ name, type: 'geography', country: 'AU' })),
+            { name: 'RU', type: 'geography', country: 'RU' },
+            { name: 'everything', type: 'ipmask', subnet: '0.0.0.0 0.0.0.0' },
+          ])
+        ),
+        'cmdb/firewall/addrgrp': json(
+          envelope([
+            { name: 'big-AU', member: n(...big) },
+            { name: 'not-RU', member: n('all'), exclude: 'enable', 'exclude-member': n('RU') },
+          ])
+        ),
+      })
+    );
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(byId(out, 20)).toMatchObject({ sourceRestriction: 'unknown' });
+    expect(byId(out, 20).reason).toContain('more members than this tool reads');
+    expect(byId(out, 21)).toMatchObject({ sourceRestriction: 'any' });
+    expect(byId(out, 22)).toMatchObject({ sourceRestriction: 'unknown' });
+    expect(byId(out, 23)).toMatchObject({ sourceRestriction: 'any' });
+    expect(byId(out, 24)).toMatchObject({ sourceRestriction: 'any' });
+    expect(out.policies.policies[3].sources[0]).toBe('everything (all addresses: 0.0.0.0/0)');
+  });
+
   it('unreadable address objects make sources unknown, not open', async () => {
     const { fn } = fakeForticloud(routes({ 'cmdb/firewall/address': json({ status: 'error', http_status: 403 }, 403) }));
     setFetchForTests(fn);

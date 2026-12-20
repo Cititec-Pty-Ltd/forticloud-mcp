@@ -1,4 +1,5 @@
 import type { Api } from '../client.js';
+import { MAX_NESTED } from '../fortios.js';
 import { checkSerial, timeIn } from './format.js';
 import { isPrivate, parseFortiosNet, subnetText } from './ip.js';
 import { checkVdom, cutInfo, deviceInfo } from './network.js';
@@ -55,7 +56,8 @@ const failText = (g: Got) => (g.ok ? 'it was cut' : `${g.fail.reason}${g.httpSta
 type Obj =
   | { kind: 'geography'; country?: string }
   | { kind: 'address'; text?: string; type?: string }
-  | { kind: 'group'; members: string[]; excluded: string[] }
+  | { kind: 'all'; text: string }
+  | { kind: 'group'; members: string[]; excluded: string[]; cut: boolean }
   | { kind: 'vip'; text: string };
 
 interface Book {
@@ -77,6 +79,9 @@ function addressObj(r: Raw, v6: boolean): Obj {
           : type === undefined || type === 'ipmask'
             ? subnetText(r.subnet)
             : undefined;
+  // An object that covers every address is "all", whatever it is called.
+  if (t === '0.0.0.0/0' || t === '::/0' || t === '0.0.0.0-255.255.255.255' || (v6 && /^::\/0$/.test(String(r.ip6 ?? '').trim())))
+    return { kind: 'all', text: t ?? '::/0' };
   return { kind: 'address', text: t, type };
 }
 
@@ -95,43 +100,67 @@ function buildBook(addr: Got | undefined, groups: Got | undefined, vips: Got | u
   if (addr?.ok) for (const r of addr.res.rows) if (text(r.name, 80)) objects.set(text(r.name, 80)!, addressObj(r, v6));
   if (groups?.ok)
     for (const r of groups.res.rows)
-      if (text(r.name, 80)) objects.set(text(r.name, 80)!, { kind: 'group', members: names(r.member), excluded: on(r.exclude) ? names(r['exclude-member']) : [] });
+      if (text(r.name, 80)) {
+        const members = names(r.member);
+        const excluded = on(r.exclude) ? names(r['exclude-member']) : [];
+        // A member list at the cap may have been cut: members past it are not known.
+        objects.set(text(r.name, 80)!, { kind: 'group', members, excluded, cut: list(r.member).length >= MAX_NESTED || list(r['exclude-member']).length >= MAX_NESTED });
+      }
   return { objects, complete: whole(addr) && whole(groups) };
 }
 
 interface Resolved {
+  /** A plain "all" (or an object covering every address) outside any group with exclusions. */
   any: boolean;
   countries: Set<string>;
   specific: Set<string>;
-  excluded: Set<string>;
   unknown: Set<string>;
   vips: Set<string>;
+  /** Groups whose member list may have been cut. */
+  cut: Set<string>;
+  /** Groups that hold "all" and exclude members: each is every address except its excluded members. */
+  exceptGroups: { name: string; excluded: string[] }[];
 }
 
-/** Opens groups (to depth 8) and sorts each address into any, a country, specific addresses or unknown. */
-function resolve(list_: string[], book: Book): Resolved {
-  const out: Resolved = { any: false, countries: new Set(), specific: new Set(), excluded: new Set(), unknown: new Set(), vips: new Set() };
-  const walk = (name: string, depth: number, seen: Set<string>) => {
+const emptyResolved = (): Resolved => ({ any: false, countries: new Set(), specific: new Set(), unknown: new Set(), vips: new Set(), cut: new Set(), exceptGroups: [] });
+
+/**
+ * Opens groups (to depth 8) and sorts each address into any, a country, specific addresses or unknown.
+ * A group with excluded members is resolved on its own, so its exclusions apply to it only.
+ */
+function resolve(list_: string[], book: Book, depth = 0, seen: Set<string> = new Set()): Resolved {
+  const out = emptyResolved();
+  const merge = (r: Resolved, keepAny: boolean) => {
+    if (keepAny && r.any) out.any = true;
+    for (const k of ['countries', 'specific', 'unknown', 'vips', 'cut'] as const) for (const x of r[k]) out[k].add(x);
+    out.exceptGroups.push(...r.exceptGroups);
+  };
+  for (const name of list_) {
     if (isAny(name)) {
       out.any = true;
-      return;
+      continue;
     }
-    if (name.toLowerCase() === 'none') return;
+    if (name.toLowerCase() === 'none') continue;
     const o = book.objects.get(name);
-    if (!o || depth > 8 || seen.has(name)) {
-      if (!o) out.unknown.add(name);
-      return;
+    if (!o) {
+      out.unknown.add(name);
+      continue;
     }
+    if (depth > 8 || seen.has(name)) continue;
     if (o.kind === 'geography') out.countries.add(o.country ?? `${name} (country not set)`);
+    else if (o.kind === 'all') out.any = true;
     else if (o.kind === 'address') out.specific.add(o.text ? `${name} (${o.text})` : name);
     else if (o.kind === 'vip') out.vips.add(`${name} (${o.text})`);
     else {
-      const next = new Set(seen).add(name);
-      for (const m of o.members) walk(m, depth + 1, next);
-      for (const x of o.excluded) out.excluded.add(x);
+      if (o.cut) out.cut.add(name);
+      const inner = resolve(o.members, book, depth + 1, new Set(seen).add(name));
+      if (o.excluded.length && inner.any) {
+        // Every address except the excluded members (any other members are inside "all" already).
+        out.exceptGroups.push({ name, excluded: o.excluded });
+        merge({ ...inner, any: false, countries: new Set(), specific: new Set() }, false);
+      } else merge(inner, true);
     }
-  };
-  for (const n of list_) walk(n, 0, new Set());
+  }
   return out;
 }
 
@@ -143,6 +172,7 @@ function show(name: string, book: Book): string {
   if (o.kind === 'geography') return `${name} (country ${o.country ?? 'not set'})`;
   if (o.kind === 'address') return o.text && o.text !== name ? `${name} (${o.text})` : name;
   if (o.kind === 'vip') return `${name} (${o.text})`;
+  if (o.kind === 'all') return `${name} (all addresses: ${o.text})`;
   return `${name} (group: ${firstN(o.members, 8)}${o.excluded.length ? `; excluding ${firstN(o.excluded, 5)}` : ''})`;
 }
 
@@ -161,33 +191,44 @@ function sourceVerdict(sources: string[], negate: boolean, book: Book, label = '
   const r = resolve(sources.length ? sources : ['all'], book);
   const countries = [...r.countries].sort();
   const specific = [...r.specific];
-  const excludedCountries = [...r.excluded]
-    .map((x) => book.objects.get(x))
-    .filter((o): o is Extract<Obj, { kind: 'geography' }> => o?.kind === 'geography')
-    .map((o) => o.country ?? '?')
-    .sort();
-  // "all" wins over anything else; otherwise one unresolved source makes the answer unknown.
-  if (r.unknown.size && !r.any)
+  const countryOf = (x: string) => {
+    const o = book.objects.get(x);
+    return o?.kind === 'geography' ? (o.country ?? '?') : undefined;
+  };
+  // "all" wins over anything else; otherwise one unresolved source, or a group whose members may be
+  // cut, makes the answer unknown.
+  if (!r.any && (r.unknown.size || r.cut.size))
     return {
       sourceRestriction: 'unknown',
-      reason: `${label}source ${firstN([...r.unknown], 5)} could not be resolved${book.complete ? ' (not an address object or group this tool reads; it may be a dynamic or external object, or a VIP group)' : ' (the address objects or groups could not be read in full)'}`,
+      reason: r.cut.size
+        ? `${label}group ${firstN([...r.cut], 5)} has more members than this tool reads (${MAX_NESTED}), so its other members are not known`
+        : `${label}source ${firstN([...r.unknown], 5)} could not be resolved${book.complete ? ' (not an address object or group this tool reads; it may be a dynamic or external object, or a VIP group)' : ' (the address objects or groups could not be read in full)'}`,
     };
   if (negate) {
     if (r.any) return { sourceRestriction: 'none', reason: `${label}source is negated "all", so the policy matches no address` };
+    if (r.exceptGroups.length)
+      return { sourceRestriction: 'unknown', reason: `${label}a negated source holds group ${r.exceptGroups.map((g) => g.name).join(', ')}, which excludes members; check it by hand` };
     return {
       sourceRestriction: 'any-except',
       countries: countries.length ? countries : undefined,
       reason: `${label}any address except ${firstN([...countries.map((c) => `country ${c}`), ...specific], 8)} (source negated)`,
     };
   }
-  if (r.any) {
-    if (r.excluded.size)
-      return {
-        sourceRestriction: 'any-except',
-        excludedCountries: excludedCountries.length ? excludedCountries : undefined,
-        reason: `${label}any address except the group's excluded members ${firstN([...r.excluded].map((x) => show(x, book)), 8)}`,
-      };
-    return { sourceRestriction: 'any', reason: `${label}any address (source "all")` };
+  if (r.any) return { sourceRestriction: 'any', reason: `${label}any address (source "all" or an object covering every address)` };
+  if (r.exceptGroups.length) {
+    // The union of the sources: an address is left out only if every exclusion group leaves it out
+    // and no other source allows it.
+    const sets = r.exceptGroups.map((g) => new Set(g.excluded));
+    const both = [...sets[0]].filter((x) => sets.every((st) => st.has(x)));
+    const left = both.filter((x) => !(countryOf(x) && r.countries.has(countryOf(x)!)));
+    const excludedCountries = left.map(countryOf).filter((x): x is string => !!x).sort();
+    return {
+      sourceRestriction: left.length ? 'any-except' : 'any',
+      excludedCountries: excludedCountries.length ? excludedCountries : undefined,
+      reason: left.length
+        ? `${label}any address except ${firstN(left.map((x) => show(x, book)), 8)} (excluded by group ${r.exceptGroups.map((g) => g.name).join(', ')})${specific.length ? '; specific sources may allow some of those back' : ''}`
+        : `${label}any address: the excluded members are allowed back by another source`,
+    };
   }
   if (countries.length && !specific.length)
     return { sourceRestriction: 'country', countries, reason: `${label}only from ${plural(countries.length, 'country', 'countries')}: ${countries.join(', ')}` };
