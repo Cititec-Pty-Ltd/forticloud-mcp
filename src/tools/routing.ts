@@ -335,15 +335,21 @@ export const RULE_MODE: Record<string, string> = {
   'load-balance': 'Maximize Bandwidth (SLA)',
 };
 
-/** Every member reads down and none has a latency or an answered probe: the check is not getting answers. */
-export function notProbing(live: Raw[] | undefined): boolean {
-  return !!live?.length && live.every((l) => /^(down|dead|error)$/i.test(String(l.state ?? '')) && l.latencyMs === undefined && !l.packetsReceived);
+const silent = (l: Raw) => /^(down|dead|error)$/i.test(String(l.state ?? '')) && l.latencyMs === undefined && !l.packetsReceived;
+
+/**
+ * The check gets no answers on any member, while every one of those members is up in another health
+ * check: the check itself is not working, so its "down" says nothing about the links. A silent check
+ * with no other check to compare against is still taken as the link down (a real outage looks the same).
+ */
+export function notProbing(live: Raw[] | undefined, upElsewhere: Set<string>): boolean {
+  return !!live?.length && live.every((l) => silent(l) && upElsewhere.has(String(l.interface ?? '')));
 }
 
 interface Sdwan {
   enabled?: boolean;
   members: { seq?: number; interface?: string; zone?: string; status?: string; gateway?: string; priority?: number; weight?: number }[];
-  healthChecks: { name?: string; servers?: string[]; protocol?: string; members?: string[]; updateStaticRoute?: string; live?: Raw[]; sla?: Raw[]; paddedServers?: string[] }[];
+  healthChecks: { name?: string; liveNote?: string; servers?: string[]; protocol?: string; members?: string[]; updateStaticRoute?: string; live?: Raw[]; sla?: Raw[]; paddedServers?: string[] }[];
   rules: { name?: string; mode?: string; modeLabel?: string; healthChecks?: string[] }[];
 }
 
@@ -391,6 +397,10 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
     if (seqs.includes(0)) return ['all members'];
     return seqs.map((s) => seqToIface.get(s) ?? `member ${s}`);
   };
+  // Per health check, the members another check sees up with an answer.
+  const upIn = new Map<string, Set<string>>();
+  for (const [n, rows] of hcLive) upIn.set(n, new Set(rows.filter((r) => /^up$/i.test(String(r.status ?? '')) && num(r.latency) !== undefined).map((r) => String(r.interface ?? ''))));
+  const upElsewhere = (name: string) => new Set([...upIn].filter(([n]) => n !== name).flatMap(([, set]) => [...set]));
   const configured = list(cfg?.['health-check']).map((h) => {
     const name = text(h.name, 80);
     const hcMembers = memberNames(h.members);
@@ -399,7 +409,7 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
     );
     const { servers, padded } = parseServers(h.server);
     const live = name && hcLive.has(name) ? hcLive.get(name)!.map(probe) : undefined;
-    const quiet = notProbing(live);
+    const quiet = notProbing(live, upElsewhere(name ?? ''));
     return compact({
       name,
       servers: servers.length ? servers : undefined,
@@ -418,7 +428,7 @@ function sdwanSection(cfgGot: Got & { legacy?: boolean }, hcGot: Got, memGot: Go
       updateCascadeInterface: text(h['update-cascade-interface'], 10),
       live,
       liveNote: quiet
-        ? 'Every member reads down with no latency and no answered probe: the check is not getting answers (check its servers and protocol). This alone does not show the links are down; routes are not taken out for it here.'
+        ? 'Every member reads down with no latency and no answered probe, while another health check sees the same members up: the check itself is not getting answers (check its servers and protocol). It is not taken as the links down.'
         : undefined,
       paddedServers: padded.length ? padded : undefined,
     });
@@ -810,7 +820,7 @@ function summarize(input: {
     }
     for (const h of sdwan?.healthChecks ?? []) {
       if (h.paddedServers?.length) summary += ` Health check ${h.name ?? '?'} has a server with spaces inside its quotes, so it gets no answers.`;
-      else if (notProbing(h.live)) summary += ` Health check ${h.name ?? '?'} reads every member down with no answers: the check is not working, which alone does not mean the links are down.`;
+      else if (h.liveNote) summary += ` Health check ${h.name ?? '?'} reads every member down with no answers: the check is not working, which alone does not mean the links are down.`;
       else if (h.sla?.length && h.live?.length && h.live.every((l) => Array.isArray(l.slaTargetsMet) && l.slaTargetsMet.length === 0))
         summary += ` No member meets health check ${h.name ?? '?'}'s SLA targets.`;
     }
@@ -930,7 +940,7 @@ async function getRouting(args: Raw, api: Api) {
     if (!iface || !/^(down|dead|error)$/i.test(String(r.status ?? ''))) continue;
     if (hcConfig.get(name)?.updateStaticRoute === 'disable') continue;
     // A check that gets no answers on any member says nothing about the links.
-    if (notProbing(hcConfig.get(name)?.live)) continue;
+    if (hcConfig.get(name)?.liveNote) continue;
     sdwanDown.set(iface, [...(sdwanDown.get(iface) ?? []), name]);
   }
   const liveRoutes = liveGot.ok

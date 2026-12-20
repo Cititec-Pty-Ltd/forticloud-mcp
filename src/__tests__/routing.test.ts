@@ -623,6 +623,20 @@ describe('forticloud_get_routing: SD-WAN read fixes (live review, 21 Dec 2026)',
     expect(t).toContain("No member meets health check Google.com's SLA targets.");
   });
 
+  it('a silent check with no other check to compare is still a link down', async () => {
+    const only = {
+      ...REVIEW,
+      'monitor/virtual-wan/health-check': json(envelope({ Default_Office_365: { wan1: { status: 'up', latency: 8 }, wan2: { status: 'down', packet_sent: 50, packet_received: 0 } } })),
+      'monitor/router/ipv4': json(envelope([connected, liveDefault('wan1', '198.51.100.1', 1, 1)])),
+    };
+    const { fn } = fakeForticloud(routingRoutes(SN, only));
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    const o365 = out.sdwan.healthChecks.find((h: any) => h.name === 'Default_Office_365');
+    expect(o365.liveNote).toBeUndefined();
+    expect(out.summary.defaultRoutes.find((r: any) => r.interface === 'wan2').reason).toContain('Default_Office_365 reports wan2 down');
+  });
+
   it('parses quoted, unquoted and empty server values', async () => {
     const { parseServers } = await import('../tools/routing.js');
     expect(parseServers('"a.example" "b.example"')).toEqual({ servers: ['a.example', 'b.example'], padded: [] });
