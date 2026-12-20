@@ -749,7 +749,78 @@ export const FORTIOS_ENDPOINTS = {
       fqdn: true,
       'associated-interface': true,
       comment: true,
+      country: true,
     },
+  },
+  /**
+   * Firewall policies in full for forticloud_get_firewall_policies: interfaces, addresses (IPv4 and
+   * IPv6), internet services, services, schedule, action, NAT, users and groups, security profiles and
+   * the comment. Nothing else is kept.
+   */
+  policiesFull: {
+    path: 'cmdb/firewall/policy',
+    results: 'list',
+    maxItems: 10_000,
+    fields: {
+      policyid: true,
+      name: true,
+      status: true,
+      action: true,
+      srcintf: { name: true },
+      dstintf: { name: true },
+      srcaddr: { name: true },
+      dstaddr: { name: true },
+      'srcaddr-negate': true,
+      'dstaddr-negate': true,
+      srcaddr6: { name: true },
+      dstaddr6: { name: true },
+      'internet-service': true,
+      'internet-service-name': { name: true },
+      'internet-service-negate': true,
+      'internet-service-src': true,
+      'internet-service-src-name': { name: true },
+      'internet-service-src-negate': true,
+      service: { name: true },
+      'service-negate': true,
+      schedule: true,
+      nat: true,
+      ippool: true,
+      poolname: { name: true },
+      groups: { name: true },
+      users: { name: true },
+      'geoip-match': true,
+      'geoip-anycast': true,
+      'match-vip': true,
+      'utm-status': true,
+      'inspection-mode': true,
+      'av-profile': true,
+      'webfilter-profile': true,
+      'ips-sensor': true,
+      'application-list': true,
+      logtraffic: true,
+      comments: true,
+    },
+  },
+  /** Firewall address groups (members and excluded members). */
+  addressGroups: {
+    path: 'cmdb/firewall/addrgrp',
+    results: 'list',
+    maxItems: 5_000,
+    fields: { name: true, type: true, member: { name: true }, exclude: true, 'exclude-member': { name: true }, comment: true },
+  },
+  /** IPv6 address objects. */
+  addresses6: {
+    path: 'cmdb/firewall/address6',
+    results: 'list',
+    maxItems: 5_000,
+    fields: { name: true, type: true, ip6: true, 'start-ip': true, 'end-ip': true, fqdn: true, country: true, comment: true },
+  },
+  /** IPv6 address groups. */
+  addressGroups6: {
+    path: 'cmdb/firewall/addrgrp6',
+    results: 'list',
+    maxItems: 5_000,
+    fields: { name: true, member: { name: true }, comment: true },
   },
 } as const satisfies Record<string, FortiosEndpoint>;
 
