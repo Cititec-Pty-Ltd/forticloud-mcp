@@ -131,7 +131,9 @@ describe('forticloud_get_firewall_policies', () => {
     setFetchForTests(fn);
     let out = dataOf(await call({ serial: SN, inbound_only: true, max_rows: 3 }));
     expect(out.policies.policies.map((p: any) => p.id)).toEqual([1, 2, 3]);
-    expect(out.policies.shown).toContain('3 of 7');
+    expect(out.policies.shown).toBe('3 of 7; raise max_rows (up to 500) or ask for one policy_id');
+    out = dataOf(await call({ serial: SN, max_rows: 2 }));
+    expect(out.policies.shown).toBe('2 of 9; raise max_rows (up to 500), set inbound_only or ask for one policy_id');
     out = dataOf(await call({ serial: SN, policy_id: 2 }));
     expect(out.policies.policies.map((p: any) => p.id)).toEqual([2]);
     expect(out.summary.inbound.map((i: any) => i.id)).toEqual([2]);
@@ -206,6 +208,7 @@ describe('forticloud_get_firewall_policies', () => {
             zone: n('virtual-wan-link', 'SDWAN', 'overlay'),
             members: [
               { 'seq-num': 1, interface: 'wan1', zone: 'SDWAN' },
+              { 'seq-num': 3, interface: 'wan2', zone: 'SDWAN' },
               { 'seq-num': 2, interface: 'vpn-hub', zone: 'overlay' },
             ],
           })
@@ -215,10 +218,10 @@ describe('forticloud_get_firewall_policies', () => {
     );
     setFetchForTests(fn);
     const out = dataOf(await call({ serial: SN }));
-    expect(out.wanFacing.SDWAN).toBe('SD-WAN zone holding wan1');
+    expect(out.wanFacing.SDWAN).toBe('SD-WAN zone holding wan1, wan2');
     expect(out.wanFacing.overlay).toBeUndefined();
     expect(out.summary.inbound.map((i: any) => i.id)).toEqual([30]);
-    expect(byId(out, 30)).toMatchObject({ sourceRestriction: 'country', countries: ['AU'], from: ['SDWAN (SD-WAN zone holding wan1)'] });
+    expect(byId(out, 30)).toMatchObject({ sourceRestriction: 'country', countries: ['AU'], from: ['SDWAN (SD-WAN zone holding wan1, wan2)'] });
     expect(byId(out, 30).portForwards).toEqual([expect.stringContaining('tcp 443 -> 443'), expect.stringContaining('tcp 3389 -> 3389')]);
     expect(out.policies.policies[0].destinations[0]).toMatch(/^NVR-PF \(VIP group: web-vip \(VIP .*rdp-vip \(VIP/);
   });

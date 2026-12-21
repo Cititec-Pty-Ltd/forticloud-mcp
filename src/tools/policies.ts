@@ -310,11 +310,13 @@ async function getFirewallPolicies(args: Raw, api: Api) {
   // SD-WAN zones (SDWAN, virtual-wan-link, ...) that hold a WAN-facing member. A member with no zone
   // is in virtual-wan-link. Overlay zones of IPsec tunnels only are not WAN-facing.
   if (sdwanGot.ok) {
+    const held = new Map<string, string[]>();
     for (const m of list(sdwanGot.res.rows[0]?.members)) {
       const iface = text(m.interface, 40);
       const zone = text(m.zone, 40) || 'virtual-wan-link';
-      if (iface && wan.has(iface) && !wan.has(zone)) wan.set(zone, `SD-WAN zone holding ${iface}`);
+      if (iface && wan.has(iface)) held.set(zone, [...(held.get(zone) ?? []), iface]);
     }
+    for (const [zone, members] of held) if (!wan.has(zone)) wan.set(zone, `SD-WAN zone holding ${[...new Set(members)].join(', ')}`);
   } else if (sdwanGot.fail.reason !== 'not_supported') wan.set('virtual-wan-link', 'the default SD-WAN zone (SD-WAN settings not read)');
   const interfacesKnown = ifGot.ok && whole(ifGot);
 
@@ -411,6 +413,12 @@ async function getFirewallPolicies(args: Raw, api: Api) {
   const inbound = policies.filter((p) => p.inboundRow && (onlyId === undefined || p.row.id === onlyId)).map((p) => p.inboundRow!);
   const count = (r: Restriction) => inbound.filter((i) => i.sourceRestriction === r || i.sourceRestriction6 === r).length;
 
+  // How to see the policies left out: only the options not already in use.
+  const moreHint = () => {
+    const tips = [...(maxRows < 500 ? ['raise max_rows (up to 500)'] : []), ...(inboundOnly ? [] : ['set inbound_only']), 'ask for one policy_id'];
+    return tips.length > 1 ? `${tips.slice(0, -1).join(', ')} or ${tips[tips.length - 1]}` : tips[0];
+  };
+
   const reads = [polGot, ifGot, zoneGot, sdwanGot, vipGot, vgrpGot, addrGot, grpGot, ...(addr6Got ? [addr6Got] : []), ...(grp6Got ? [grp6Got] : [])];
   const unread = reads.filter((x): x is Extract<Got, { ok: false }> => !x.ok);
   const truncated = reads.filter((x) => x.ok && (x.res.truncated || x.res.nestedCut)).map((x) => x.read);
@@ -461,7 +469,7 @@ async function getFirewallPolicies(args: Raw, api: Api) {
       ? compact({
           source: READ.policies,
           total: rows.length,
-          shown: chosen.length > maxRows ? `${maxRows} of ${chosen.length}; raise max_rows (up to 500), set inbound_only, or ask for one policy_id` : undefined,
+          shown: chosen.length > maxRows ? `${maxRows} of ${chosen.length}; ${moreHint()}` : undefined,
           ...cutInfo([[polGot.read, polGot.res], ...(addrGot.ok ? [[addrGot.read, addrGot.res] as [string, typeof addrGot.res]] : []), ...(grpGot.ok ? [[grpGot.read, grpGot.res] as [string, typeof grpGot.res]] : [])]),
           policies: chosen.slice(0, maxRows).map((p) => p.row),
         })
