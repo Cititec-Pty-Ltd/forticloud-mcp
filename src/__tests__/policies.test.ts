@@ -74,6 +74,8 @@ const BASE: Record<string, Route | Response> = {
     ])
   ),
   'cmdb/firewall/addrgrp': json(envelope([{ name: 'AU-NZ', member: n('AU', 'NZ'), exclude: 'disable' }])),
+  'cmdb/system/sdwan': json(envelope({ status: 'disable', zone: n('virtual-wan-link'), members: [] })),
+  'cmdb/firewall/vipgrp': json(envelope([])),
 };
 
 function routes(reads: Record<string, Route | Response> = {}) {
@@ -120,8 +122,8 @@ describe('forticloud_get_firewall_policies', () => {
     expect(out.policies.policies[2].sources).toEqual(['AU-NZ (group: AU, NZ)']);
     expect(out.policies.policies[4]).toMatchObject({ id: 5, nat: 'interface address' });
     expect(out.policies.policies[4].inbound).toBeUndefined();
-    // No IPv6 object named, so no IPv6 reads: 6 FortiOS reads.
-    expect(fortiosCalls(calls)).toHaveLength(6);
+    // No IPv6 object named, so no IPv6 reads: 8 FortiOS reads.
+    expect(fortiosCalls(calls)).toHaveLength(8);
   });
 
   it('inbound_only and policy_id narrow the list; max_rows caps it', async () => {
@@ -149,7 +151,7 @@ describe('forticloud_get_firewall_policies', () => {
     setFetchForTests(fn);
     const out = dataOf(await call({ serial: SN }));
     expect(byId(out, 10)).toMatchObject({ sourceRestriction: 'any-except', excludedCountries: ['RU'], sourceRestriction6: 'country', countries6: ['AU'] });
-    expect(fortiosCalls(calls)).toHaveLength(8);
+    expect(fortiosCalls(calls)).toHaveLength(10);
   });
 
   it('review fixes: a cut group is unknown; exclusions stay with their group; an all-covering object is any', async () => {
@@ -188,6 +190,50 @@ describe('forticloud_get_firewall_policies', () => {
     expect(byId(out, 23)).toMatchObject({ sourceRestriction: 'any' });
     expect(byId(out, 24)).toMatchObject({ sourceRestriction: 'any' });
     expect(out.policies.policies[3].sources[0]).toBe('everything (all addresses: 0.0.0.0/0)');
+  });
+
+  it('a policy from an SD-WAN zone holding a WAN member is inbound; a VIP group opens to its port forwards', async () => {
+    const policies = [
+      pol(30, { srcintf: n('SDWAN'), srcaddr: n('AU'), dstaddr: n('NVR-PF') }),
+      pol(31, { srcintf: n('overlay'), srcaddr: n('all') }),
+    ];
+    const { fn } = fakeForticloud(
+      routes({
+        'cmdb/firewall/policy': json(envelope(policies)),
+        'cmdb/system/sdwan': json(
+          envelope({
+            status: 'enable',
+            zone: n('virtual-wan-link', 'SDWAN', 'overlay'),
+            members: [
+              { 'seq-num': 1, interface: 'wan1', zone: 'SDWAN' },
+              { 'seq-num': 2, interface: 'vpn-hub', zone: 'overlay' },
+            ],
+          })
+        ),
+        'cmdb/firewall/vipgrp': json(envelope([{ name: 'NVR-PF', interface: 'any', member: n('web-vip', 'rdp-vip') }])),
+      })
+    );
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(out.wanFacing.SDWAN).toBe('SD-WAN zone holding wan1');
+    expect(out.wanFacing.overlay).toBeUndefined();
+    expect(out.summary.inbound.map((i: any) => i.id)).toEqual([30]);
+    expect(byId(out, 30)).toMatchObject({ sourceRestriction: 'country', countries: ['AU'], from: ['SDWAN (SD-WAN zone holding wan1)'] });
+    expect(byId(out, 30).portForwards).toEqual([expect.stringContaining('tcp 443 -> 443'), expect.stringContaining('tcp 3389 -> 3389')]);
+    expect(out.policies.policies[0].destinations[0]).toMatch(/^NVR-PF \(VIP group: web-vip \(VIP .*rdp-vip \(VIP/);
+  });
+
+  it('when the SD-WAN settings cannot be read, virtual-wan-link still counts as WAN-facing', async () => {
+    const { fn } = fakeForticloud(
+      routes({
+        'cmdb/firewall/policy': json(envelope([pol(40, { srcintf: n('virtual-wan-link'), srcaddr: n('all') })])),
+        'cmdb/system/sdwan': json({ status: 'error', http_status: 403 }, 403),
+      })
+    );
+    setFetchForTests(fn);
+    const out = dataOf(await call({ serial: SN }));
+    expect(byId(out, 40)).toMatchObject({ sourceRestriction: 'any' });
+    expect(out.summary.caveats.join(' ')).toContain('SD-WAN settings could not be read');
   });
 
   it('unreadable address objects make sources unknown, not open', async () => {

@@ -801,6 +801,13 @@ export const FORTIOS_ENDPOINTS = {
       comments: true,
     },
   },
+  /** VIP groups (port forwards grouped under one name). */
+  vipGroups: {
+    path: 'cmdb/firewall/vipgrp',
+    results: 'list',
+    maxItems: 1_000,
+    fields: { name: true, interface: true, member: { name: true }, comments: true },
+  },
   /** Firewall address groups (members and excluded members). */
   addressGroups: {
     path: 'cmdb/firewall/addrgrp',

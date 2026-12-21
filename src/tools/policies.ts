@@ -3,7 +3,7 @@ import { MAX_NESTED } from '../fortios.js';
 import { checkSerial, timeIn } from './format.js';
 import { isPrivate, parseFortiosNet, subnetText } from './ip.js';
 import { checkVdom, cutInfo, deviceInfo } from './network.js';
-import { get, notTried } from './routing.js';
+import { get, isLegacySdwan, notTried } from './routing.js';
 import type { Ctx, Got } from './routing.js';
 import { clean, compact, num } from './shared.js';
 import type { ToolSpec } from './spec.js';
@@ -15,9 +15,9 @@ import type { ToolSpec } from './spec.js';
  * interface, a zone that holds one, or "any") how its source is restricted: any address, a country
  * list, an internet service, specific addresses, or a mix.
  *
- * FortiOS reads: 6, plus 2 when a policy names an IPv6 address object (8 at most). The policy read
+ * FortiOS reads: 8, plus 2 when a policy names an IPv6 address object (10 at most). The policy read
  * goes first and alone (if the device does not answer, nothing else is tried); then interfaces,
- * zones, VIPs, address objects and address groups at once; then the IPv6 objects when needed. Each
+ * zones, SD-WAN settings, VIPs, VIP groups, address objects and address groups at once; then the IPv6 objects when needed. Each
  * read reports on its own, as in forticloud_get_routing; after a 429 no further read is started.
  * Only the fields on each endpoint's allowlist (src/fortios.ts) are kept.
  */
@@ -42,6 +42,9 @@ const READ = {
   interfaces: 'cmdb system/interface',
   zones: 'cmdb system/zone',
   vips: 'cmdb firewall/vip',
+  vipGroups: 'cmdb firewall/vipgrp',
+  sdwan: 'cmdb system/sdwan',
+  sdwanLegacy: 'cmdb system/virtual-wan-link',
   addresses: 'cmdb firewall/address',
   groups: 'cmdb firewall/addrgrp',
   addresses6: 'cmdb firewall/address6',
@@ -94,9 +97,13 @@ function vipText(r: Raw): string {
   return `VIP ${text(r.extip, 60) ?? '?'}${text(r.extintf, 40) ? ` on ${text(r.extintf, 40)}` : ''} -> ${mapped || '?'}${ports}`;
 }
 
-function buildBook(addr: Got | undefined, groups: Got | undefined, vips: Got | undefined, v6: boolean): Book {
+function buildBook(addr: Got | undefined, groups: Got | undefined, vips: Got | undefined, v6: boolean, vipGroups?: Got): Book {
   const objects = new Map<string, Obj>();
   if (vips?.ok) for (const r of vips.res.rows) if (text(r.name, 80)) objects.set(text(r.name, 80)!, { kind: 'vip', text: vipText(r) });
+  // A VIP group opens to its VIPs like an address group.
+  if (vipGroups?.ok)
+    for (const r of vipGroups.res.rows)
+      if (text(r.name, 80)) objects.set(text(r.name, 80)!, { kind: 'group', members: names(r.member), excluded: [], cut: list(r.member).length >= MAX_NESTED });
   if (addr?.ok) for (const r of addr.res.rows) if (text(r.name, 80)) objects.set(text(r.name, 80)!, addressObj(r, v6));
   if (groups?.ok)
     for (const r of groups.res.rows)
@@ -173,6 +180,9 @@ function show(name: string, book: Book): string {
   if (o.kind === 'address') return o.text && o.text !== name ? `${name} (${o.text})` : name;
   if (o.kind === 'vip') return `${name} (${o.text})`;
   if (o.kind === 'all') return `${name} (all addresses: ${o.text})`;
+  // A group of VIPs shows each port forward.
+  if (o.members.length && o.members.every((m) => book.objects.get(m)?.kind === 'vip'))
+    return `${name} (VIP group: ${o.members.slice(0, 20).map((m) => show(m, book)).join('; ')}${o.members.length > 20 ? `; and ${o.members.length - 20} more` : ''})`;
   return `${name} (group: ${firstN(o.members, 8)}${o.excluded.length ? `; excluding ${firstN(o.excluded, 5)}` : ''})`;
 }
 
@@ -202,7 +212,7 @@ function sourceVerdict(sources: string[], negate: boolean, book: Book, label = '
       sourceRestriction: 'unknown',
       reason: r.cut.size
         ? `${label}group ${firstN([...r.cut], 5)} has more members than this tool reads (${MAX_NESTED}), so its other members are not known`
-        : `${label}source ${firstN([...r.unknown], 5)} could not be resolved${book.complete ? ' (not an address object or group this tool reads; it may be a dynamic or external object, or a VIP group)' : ' (the address objects or groups could not be read in full)'}`,
+        : `${label}source ${firstN([...r.unknown], 5)} could not be resolved${book.complete ? ' (not an address object or group this tool reads; it may be a dynamic or external object)' : ' (the address objects or groups could not be read in full)'}`,
     };
   if (negate) {
     if (r.any) return { sourceRestriction: 'none', reason: `${label}source is negated "all", so the policy matches no address` };
@@ -255,15 +265,20 @@ async function getFirewallPolicies(args: Raw, api: Api) {
   if (!polGot.ok && polGot.fail.reason === 'rate_limited') throw ctx.rateLimit!;
   const down = !polGot.ok && polGot.deviceDown;
   const skip = (read: string) => notTried(read, `not tried: the ${READ.policies} read failed, so the device is probably not reachable through FortiGate Cloud`);
-  const [ifGot, zoneGot, vipGot, addrGot, grpGot] =
+  // SD-WAN settings come from system/virtual-wan-link on FortiOS 6.2 and older.
+  const legacy = isLegacySdwan(ctx.meta.version);
+  const sdwanRead = legacy ? READ.sdwanLegacy : READ.sdwan;
+  const [ifGot, zoneGot, sdwanGot, vipGot, vgrpGot, addrGot, grpGot] =
     down || !polGot.ok
-      ? [READ.interfaces, READ.zones, READ.vips, READ.addresses, READ.groups].map((r) =>
+      ? [READ.interfaces, READ.zones, sdwanRead, READ.vips, READ.vipGroups, READ.addresses, READ.groups].map((r) =>
           down ? skip(r) : notTried(r, `not tried: the ${READ.policies} read failed (${failText(polGot)})`)
         )
       : await Promise.all([
           get(ctx, 'adminInterfaces', READ.interfaces),
           get(ctx, 'zones', READ.zones),
+          get(ctx, legacy ? 'sdwanLegacy' : 'sdwanConfig', sdwanRead),
           get(ctx, 'vips', READ.vips),
+          get(ctx, 'vipGroups', READ.vipGroups),
           get(ctx, 'addresses', READ.addresses),
           get(ctx, 'addressGroups', READ.groups),
         ]);
@@ -273,7 +288,7 @@ async function getFirewallPolicies(args: Raw, api: Api) {
   const uses6 = rows.some((p) => [...names(p.srcaddr6), ...names(p.dstaddr6)].some((n) => !isAny(n) && n.toLowerCase() !== 'none'));
   const [addr6Got, grp6Got] = uses6 && polGot.ok ? await Promise.all([get(ctx, 'addresses6', READ.addresses6), get(ctx, 'addressGroups6', READ.groups6)]) : [undefined, undefined];
 
-  const book = buildBook(addrGot, grpGot, vipGot, false);
+  const book = buildBook(addrGot, grpGot, vipGot, false, vgrpGot);
   const book6 = buildBook(addr6Got, grp6Got, undefined, true);
 
   // WAN-facing interfaces: role wan or a public IPv4 address; and zones that hold one.
@@ -292,6 +307,15 @@ async function getFirewallPolicies(args: Raw, api: Api) {
       const hit = members.find((m) => wan.has(m));
       if (hit && text(z.name, 40)) wan.set(text(z.name, 40)!, `zone holding ${hit}`);
     }
+  // SD-WAN zones (SDWAN, virtual-wan-link, ...) that hold a WAN-facing member. A member with no zone
+  // is in virtual-wan-link. Overlay zones of IPsec tunnels only are not WAN-facing.
+  if (sdwanGot.ok) {
+    for (const m of list(sdwanGot.res.rows[0]?.members)) {
+      const iface = text(m.interface, 40);
+      const zone = text(m.zone, 40) || 'virtual-wan-link';
+      if (iface && wan.has(iface) && !wan.has(zone)) wan.set(zone, `SD-WAN zone holding ${iface}`);
+    }
+  } else if (sdwanGot.fail.reason !== 'not_supported') wan.set('virtual-wan-link', 'the default SD-WAN zone (SD-WAN settings not read)');
   const interfacesKnown = ifGot.ok && whole(ifGot);
 
   const policies = rows.map((p, index) => {
@@ -387,7 +411,7 @@ async function getFirewallPolicies(args: Raw, api: Api) {
   const inbound = policies.filter((p) => p.inboundRow && (onlyId === undefined || p.row.id === onlyId)).map((p) => p.inboundRow!);
   const count = (r: Restriction) => inbound.filter((i) => i.sourceRestriction === r || i.sourceRestriction6 === r).length;
 
-  const reads = [polGot, ifGot, zoneGot, vipGot, addrGot, grpGot, ...(addr6Got ? [addr6Got] : []), ...(grp6Got ? [grp6Got] : [])];
+  const reads = [polGot, ifGot, zoneGot, sdwanGot, vipGot, vgrpGot, addrGot, grpGot, ...(addr6Got ? [addr6Got] : []), ...(grp6Got ? [grp6Got] : [])];
   const unread = reads.filter((x): x is Extract<Got, { ok: false }> => !x.ok);
   const truncated = reads.filter((x) => x.ok && (x.res.truncated || x.res.nestedCut)).map((x) => x.read);
 
@@ -395,10 +419,13 @@ async function getFirewallPolicies(args: Raw, api: Api) {
   if (polGot.ok && !interfacesKnown)
     caveats.push(`The interfaces could not be read in full (${failText(ifGot)}), so only policies from "any" or to a VIP are taken as inbound.`);
   if (polGot.ok && !zoneGot.ok) caveats.push(`The zones could not be read (${failText(zoneGot)}), so a zone holding a WAN interface is not taken as WAN-facing.`);
+  if (polGot.ok && !sdwanGot.ok && sdwanGot.fail.reason !== 'not_supported')
+    caveats.push(`The SD-WAN settings could not be read (${failText(sdwanGot)}), so only virtual-wan-link is taken as a WAN-facing SD-WAN zone; a policy from another SD-WAN zone may be missing from inbound.`);
+  if (polGot.ok && !vgrpGot.ok && vgrpGot.fail.reason !== 'not_supported') caveats.push(`The VIP groups could not be read (${failText(vgrpGot)}), so a VIP group shows by name only.`);
   if (polGot.ok && !book.complete) caveats.push('The address objects or groups could not be read in full, so some sources are unknown.');
   if (inbound.some((i) => i.countries?.length))
     caveats.push('A country object matches by FortiGuard\'s IP geolocation (geoip-match: physical location by default, or registered location), so it is not exact.');
-  caveats.push('Policies are listed in FortiOS order, the order traffic is matched; a policy above one listed here may already allow or deny the same traffic. Local-in policies (traffic to the FortiGate itself) are in forticloud_get_admin_access. Proxy and multicast policies, central SNAT and VIP groups are not read.');
+  caveats.push('Policies are listed in FortiOS order, the order traffic is matched; a policy above one listed here may already allow or deny the same traffic. Local-in policies (traffic to the FortiGate itself) are in forticloud_get_admin_access. Proxy and multicast policies and central SNAT are not read.');
 
   const summaryText = polGot.ok
     ? `${plural(rows.length, 'policy', 'policies')}; ${plural(inbound.length, 'inbound policy', 'inbound policies')} (enabled, accept, from a WAN-facing interface${interfacesKnown ? '' : ' (interfaces not known)'}): ${count('any')} open to any source, ${count('country')} limited to countries, ${count('internet-service')} limited to internet services, ${count('specific')} limited to specific addresses, ${count('mixed')} mixed, ${count('any-except')} any except a list, ${count('unknown')} unknown. WAN-facing: ${[...wan.keys()].join(', ') || 'none found'}.`
