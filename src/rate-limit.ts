@@ -64,6 +64,14 @@ export function retryDelayMs(attempt: number, retryAfterMs: number | undefined):
   return retryAfterMs;
 }
 
+/**
+ * A request label for logging, without the device serial number: the segment after /devices/ or
+ * /fgt/ becomes '{param}' and any query string is dropped. The rest is fixed by this client.
+ */
+export function routeTemplate(label: string): string {
+  return (label.split(/[?#]/, 1)[0] ?? '').replace(/\/(devices|fgt)\/[^/\s]+/g, '/$1/{param}');
+}
+
 export const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export type FetchFn = (url: string, init: RequestInit) => Promise<Response>;
@@ -106,7 +114,7 @@ export async function fetchWithRateLimitRetry(
     if (!throttled || !replaySafe) return result;
     const delay = retryDelayMs(attempt, retryAfterMs);
     if (delay === undefined) return result;
-    logger.warn('FortiCloud asked us to slow down; retrying', { status: res.status, request: label, delayMs: delay });
+    logger.warn('FortiCloud asked us to slow down; retrying', { status: res.status, request: routeTemplate(label), delayMs: delay });
     await sleep(delay);
     result = await inspect(await fetchFn(url, makeInit()));
   }

@@ -4,6 +4,12 @@ Releases are cut by semantic-release from the commit messages on `main` (the
 "Cititec release" workflow); it adds an entry above this line for each release
 and publishes the image to `ghcr.io/cititec-pty-ltd/forticloud-mcp`.
 
+## Unreleased
+
+### Fixed
+
+- Rate-limit retry: the "asked us to slow down" log line shows the call without record IDs.
+
 ## 1.4.0
 
 A read-only tool that shows how a FortiGate's management access is exposed.
