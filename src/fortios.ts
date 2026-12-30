@@ -590,7 +590,8 @@ export const FORTIOS_ENDPOINTS = {
   },
   /**
    * Management access settings from `system global` (forticloud_get_admin_access): the admin
-   * ports, telnet, HTTP to HTTPS redirect, idle timeout, lockout and the maintainer account.
+   * ports, telnet, HTTP to HTTPS redirect, idle timeout, lockout, the maintainer account and
+   * the device's own time zone.
    * Nothing else from `system global` is kept.
    */
   adminGlobal: {
@@ -608,6 +609,7 @@ export const FORTIOS_ENDPOINTS = {
       'admin-lockout-threshold': true,
       'admin-lockout-duration': true,
       'admin-maintainer': true,
+      timezone: true,
     },
   },
   /** Interfaces with what they allow to the FortiGate itself (allowaccess), IPv4 secondary and IPv6 included. */
