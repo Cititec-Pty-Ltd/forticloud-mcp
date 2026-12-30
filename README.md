@@ -181,7 +181,8 @@ Reads report on their own exactly as in the routing tool (`unreadable`, `truncat
 
 | Part | Endpoint | Kept |
 |---|---|---|
-| `adminSettings` | `cmdb/system/global` | HTTPS, HTTP, SSH and telnet ports, telnet on or off, HTTP to HTTPS redirect, idle timeout, lockout threshold and duration, maintainer account. Nothing else from `system global`. |
+| `adminSettings` | `cmdb/system/global` | HTTPS, HTTP, SSH and telnet ports, telnet on or off, HTTP to HTTPS redirect, idle timeout, lockout threshold and duration, maintainer account. Nothing else from `system global`, except the time zone below. |
+| `clock` | `cmdb/system/global` (same read) | `timeZone`: the time zone set on the FortiGate itself, an IANA name from FortiOS 7.4.2. Older versions give a number from their own list, returned as `timeZoneCode`. `portalLogView.displayTimezone` in `forticloud_get_device` is a different setting: it only changes how FortiGate Cloud shows logs. |
 | `interfaces` | `cmdb/system/interface` | Per interface that allows anything or faces the internet: name, alias, role, type, status, IPv4 (and secondary) address, IPv6 address, `management` (the sign-in services https, http, ssh, telnet allowed on IPv4), `ipv6Management`, `other` (ping, snmp, fgfm and the rest), `wanFacing` (role wan, or a public address). |
 | `administrators` | `cmdb/system/admin` | Name, profile, VDOMs, trusted hosts (IPv4 and IPv6; 0.0.0.0/0 and ::/0 count as none), `anyIpv4Host`/`anyIpv6Host`, two-factor, wildcard, remote group, and `noTrustedHost` (the names). **Never** the password or its hash, SSH public keys or the FortiToken. |
 | `apiUsers` | `cmdb/system/api-user` | Name, profile, VDOMs, trusted hosts. **Never** the API key. |

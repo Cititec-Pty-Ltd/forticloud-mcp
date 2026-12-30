@@ -38,6 +38,18 @@ const words = (v: unknown): string[] => (typeof v === 'string' ? v.split(/\s+/).
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const firstN = (xs: string[], n: number) => `${xs.slice(0, n).join(', ')}${xs.length > n ? ` and ${xs.length - n} more` : ''}`;
 
+/**
+ * The FortiGate's own time zone, from `system global`: an IANA name from FortiOS 7.4.2, a number (an index
+ * into that version's list) before that. Not FortiGate Cloud's display time zone, which only affects its log view.
+ */
+function clockOf(v: unknown): Raw | undefined {
+  const zone = typeof v === 'number' ? String(v) : text(v, 60);
+  if (!zone) return undefined;
+  return /^\d+$/.test(zone)
+    ? { timeZoneCode: zone, source: READ.global, note: 'This FortiOS version gives a number from its own time zone list, not a name: look it up in the CLI reference for this version (config system global, set timezone).' }
+    : { timeZone: zone, source: READ.global };
+}
+
 /** The reads this tool makes, by the label each section reports. */
 const READ = {
   global: 'cmdb system/global',
@@ -525,6 +537,7 @@ async function getAdminAccess(args: Raw, api: Api) {
       caveats,
       note: 'internetManagement: yes = an admin sign-in service (https, http, ssh, telnet) is allowed on a WAN-facing interface, at least one administrator (or REST API user, for https/http) has no trusted host for that address family, and no local-in deny policy could apply; restricted = every administrator (and REST API user, for https/http) has trusted hosts (local-in policies never make it restricted); no = no sign-in service on that interface; unknown = a read needed for the answer failed or was cut, or a local-in deny policy may restrict it (check the policy order, schedules and address objects by hand).',
     }),
+    clock: g ? clockOf(g.timezone) : sectionError(globalGot),
     adminSettings: settings ?? sectionError(globalGot),
     interfaces: ifGot.ok
       ? compact({
@@ -572,7 +585,7 @@ export const ADMIN_SPECS: ToolSpec[] = [
   {
     name: 'forticloud_get_admin_access',
     description:
-      "How one FortiGate's management access is exposed, read live from the device through FortiGate Cloud (read-only FortiOS API). summary.internetManagement: per WAN-facing interface (role wan or a public address), whether an admin sign-in is reachable from the internet: yes (https/http/ssh/telnet allowed, an administrator with no trusted host, and no local-in deny that could apply), restricted (every administrator has trusted hosts; local-in policies never make it restricted), no (no sign-in service allowed) or unknown (a read it depends on failed or was cut, or a local-in deny policy may restrict it and needs a check by hand; the policies are named), with the reason, the addresses and ports that allow it, and per account its trusted hosts ('any' when none). Also: interfaces with their allowaccess split into sign-in services and others (ping, snmp, fgfm...), the admin settings (HTTPS/HTTP/SSH ports, telnet, HTTPS redirect, idle timeout, lockout, maintainer account), administrators and REST API users (profile, trusted hosts IPv4 and IPv6, two-factor, wildcard, remote group), local-in policies with address names resolved, and SNMP (communities by id with their hosts and query/trap switches; v3 user names and security level). Each read reports on its own when it is not supported, denied (with the HTTP status), rate limited or truncated. Never returns passwords, password hashes, API keys, SSH keys, SNMP community strings or SNMP v3 keys.",
+      "How one FortiGate's management access is exposed, read live from the device through FortiGate Cloud (read-only FortiOS API). summary.internetManagement: per WAN-facing interface (role wan or a public address), whether an admin sign-in is reachable from the internet: yes (https/http/ssh/telnet allowed, an administrator with no trusted host, and no local-in deny that could apply), restricted (every administrator has trusted hosts; local-in policies never make it restricted), no (no sign-in service allowed) or unknown (a read it depends on failed or was cut, or a local-in deny policy may restrict it and needs a check by hand; the policies are named), with the reason, the addresses and ports that allow it, and per account its trusted hosts ('any' when none). Also: interfaces with their allowaccess split into sign-in services and others (ping, snmp, fgfm...), the admin settings (HTTPS/HTTP/SSH ports, telnet, HTTPS redirect, idle timeout, lockout, maintainer account), clock.timeZone (the time zone set on the FortiGate itself), administrators and REST API users (profile, trusted hosts IPv4 and IPv6, two-factor, wildcard, remote group), local-in policies with address names resolved, and SNMP (communities by id with their hosts and query/trap switches; v3 user names and security level). Each read reports on its own when it is not supported, denied (with the HTTP status), rate limited or truncated. Never returns passwords, password hashes, API keys, SSH keys, SNMP community strings or SNMP v3 keys.",
     params: {
       serial: { type: 'string', description: 'The FortiGate serial number, e.g. FGT60FTK00000000.', required: true, maxLength: 40 },
       vdom: { type: 'string', description: 'The VDOM, on a FortiGate with VDOMs (default: the root VDOM).', maxLength: 31 },

@@ -61,6 +61,7 @@ const BASE: Record<string, Route | Response> = {
       'admin-lockout-threshold': 3,
       'admin-lockout-duration': 60,
       'admin-maintainer': 'enable',
+      timezone: 'Australia/Sydney',
       hostname: 'example-host',
       'admin-ssh-password': 'SECRET-global-8',
     })
@@ -153,6 +154,7 @@ describe('forticloud_get_admin_access', () => {
       lockoutDurationSeconds: 60,
       maintainerAccount: 'enable',
     });
+    expect(out.clock).toEqual({ timeZone: 'Australia/Sydney', source: 'cmdb system/global' });
     expect(out.interfaces.interfaces.map((i: any) => i.name)).toEqual(['wan1', 'wan2', 'internal']);
     expect(out.interfaces.interfaces[0]).toMatchObject({ alias: 'Fibre', ip: '198.51.100.2/30', management: ['https', 'ssh'], other: ['ping', 'fgfm'] });
     expect(out.administrators).toMatchObject({ total: 1, noTrustedHost: ['admin'] });
@@ -169,6 +171,18 @@ describe('forticloud_get_admin_access', () => {
       hosts: [{ ip: '192.168.1.50/32', interface: 'internal', type: 'any' }],
     });
     expect(out.snmp.users.users[0]).toEqual({ name: 'example-snmpv3', status: 'enable', securityLevel: 'auth-priv', queries: 'enable', queryPort: 161, trapStatus: 'enable', notifyHosts: '192.168.1.50' });
+  });
+
+  it('the FortiGate time zone: a number on older FortiOS is not turned into a name; missing or unreadable says so', async () => {
+    const clock = async (route: Route | Response) => {
+      const { fn } = fakeForticloud(routes({ 'cmdb/system/global': route }));
+      setFetchForTests(fn);
+      return dataOf(await call({ serial: SN })).clock;
+    };
+    expect(await clock(json(envelope({ timezone: '65' })))).toMatchObject({ timeZoneCode: '65', note: expect.stringMatching(/not a name/) });
+    expect(await clock(json(envelope({ timezone: 65 })))).toMatchObject({ timeZoneCode: '65' });
+    expect(await clock(json(envelope({ 'admin-sport': 443 })))).toBeUndefined();
+    expect(await clock(json({ status: 'error', http_status: 404 }, 404))).toMatchObject({ reason: 'not_supported' });
   });
 
   it('every administrator and API user with trusted hosts: restricted, with the hosts named', async () => {

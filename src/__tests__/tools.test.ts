@@ -367,7 +367,7 @@ describe('FortiGate Cloud devices', () => {
     const now = Date.now();
     const { fn } = fakeForticloud(
       fgtRoutes({
-        [`${FGT}/devices/FGT60FTK00000001`]: json({ ...DEVICES[0], lastConnectTime: Math.floor(now / 1000), haMode: 'standalone' }),
+        [`${FGT}/devices/FGT60FTK00000001`]: json({ ...DEVICES[0], lastConnectTime: Math.floor(now / 1000), haMode: 'standalone', timeZone: 11, displayTimezone: 'Pacific/Noumea' }),
         [`${FGT}/devices/FGT60FTK00000001/configbackups/setting`]: json({ enabled: true, frequency: 'daily', password: 'x' }),
         [`${ASSET}/products/details`]: json({
           status: 0,
@@ -378,6 +378,10 @@ describe('FortiGate Cloud devices', () => {
     setFetchForTests(fn);
     const out = dataOf(await call('forticloud_get_device', { serial: 'fgt60ftk00000001' }));
     expect(out).toMatchObject({ serial: 'FGT60FTK00000001', connection: 'online', account: 'Example Client A', otherFields: { haMode: 'standalone' } });
+    // The portal's log view setting, kept apart so it is not read as the FortiGate's own time zone.
+    expect(out.portalLogView).toMatchObject({ displayTimezone: 'Pacific/Noumea', timeZone: 11, note: expect.stringMatching(/NOT the time zone set on the FortiGate/) });
+    expect(out.otherFields).not.toHaveProperty('displayTimezone');
+    expect(out.otherFields).not.toHaveProperty('timeZone');
     expect(out.lastSeen).toMatch(/^\d{4}-\d\d-\d\dT/);
     expect(out.configBackupSettings).toEqual({ enabled: true, frequency: 'daily', password: '[hidden]' });
     expect(out.assetManagement.supportEnd).toBeDefined();

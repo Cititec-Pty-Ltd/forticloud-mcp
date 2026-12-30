@@ -6,8 +6,13 @@ and publishes the image to `ghcr.io/cititec-pty-ltd/forticloud-mcp`.
 
 ## Unreleased
 
+### Added
+
+- `forticloud_get_admin_access` returns `clock.timeZone`, the time zone set on the FortiGate itself. No extra read.
+
 ### Fixed
 
+- `forticloud_get_device`: FortiGate Cloud's log display time zone moved from `otherFields` to `portalLogView`, with a note that it is not the FortiGate's own.
 - Rate-limit retry: the "asked us to slow down" log line shows the call without record IDs.
 
 ## 1.4.0

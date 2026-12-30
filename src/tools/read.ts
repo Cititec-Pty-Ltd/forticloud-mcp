@@ -193,7 +193,7 @@ async function listDevices(args: Raw, api: Api) {
 function extraFields(d: Raw): Raw | undefined {
   const shown = new Set([
     'sn', 'serialNumber', 'name', 'model', 'firmwareVersion', 'tunnelAlive', 'subAccountOid', 'management',
-    'contractEndTime', 'trial', 'total', 'latitude', 'longitude', 'ip',
+    'contractEndTime', 'trial', 'total', 'latitude', 'longitude', 'ip', 'displayTimezone', 'timeZone',
   ]);
   const out: Raw = {};
   for (const [k, v] of Object.entries(d)) {
@@ -201,6 +201,13 @@ function extraFields(d: Raw): Raw | undefined {
     out[k] = typeof v === 'string' ? clean(v, 200) : v;
   }
   return Object.keys(out).length ? out : undefined;
+}
+
+/** FortiGate Cloud's own time zone for a device: it only changes how the portal shows logs. */
+function portalLogView(d: Raw): Raw | undefined {
+  const view = compact({ displayTimezone: clean(d.displayTimezone, 60), timeZone: typeof d.timeZone === 'number' ? d.timeZone : clean(d.timeZone, 60) });
+  if (!Object.keys(view).length) return undefined;
+  return { ...view, note: "FortiGate Cloud's display setting for its log view only. It is NOT the time zone set on the FortiGate, so do not report it as wrong on the device: that one is clock.timeZone in forticloud_get_admin_access." };
 }
 
 async function getDevice(args: Raw, api: Api) {
@@ -237,6 +244,7 @@ async function getDevice(args: Raw, api: Api) {
   ]);
   return compact({
     ...deviceRow(raw ?? {}, accounts ?? undefined),
+    portalLogView: portalLogView(raw ?? {}),
     otherFields: extraFields(raw ?? {}),
     configBackupSettings: backup,
     assetManagement: asset,
@@ -552,7 +560,7 @@ export const READ_SPECS: ToolSpec[] = [
   {
     name: 'forticloud_get_device',
     description:
-      "One FortiGate by serial: FortiGate Cloud details (connection, firmware, account, any other fields the API returns), its automatic config backup settings, and (include_asset) its Asset Management record with entitlements and expiry.",
+      "One FortiGate by serial: FortiGate Cloud details (connection, firmware, account, any other fields the API returns; portalLogView is the portal's log display time zone, not the FortiGate's own), its automatic config backup settings, and (include_asset) its Asset Management record with entitlements and expiry.",
     params: {
       serial,
       include_asset: { type: 'boolean', description: 'Also read the Asset Management record (entitlements, support end).', default: true },
